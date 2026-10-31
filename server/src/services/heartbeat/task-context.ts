@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
-import { companies, issueThreadInteractions } from "@paperclipai/db";
-import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
+import { companies, issueThreadInteractions, projects } from "@paperclipai/db";
+import type { Db, agents, agentTaskSessions, heartbeatRuns, issueComments } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
@@ -280,6 +280,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const startingPoint = welcome?.result && "answers" in welcome.result
     ? welcome.result.answers.find(answer => answer.questionId === "what_next")?.optionIds[0]
     : undefined;
+  const chatProject = issueRef && isConversation(issueContext) && issueRef.projectId
+    ? await db.select({ id: projects.id, name: projects.name }).from(projects)
+        .where(eq(projects.id, issueRef.projectId)).then((rows) => rows[0] ?? null)
+    : null;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
@@ -383,6 +387,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           workMode: issueRef.workMode,
           conversationAgentId: issueContext?.conversationAgentId,
           executionPolicy: issueContext?.executionPolicy,
+          project: chatProject,
           description: issueRef.description,
         }
       : null,

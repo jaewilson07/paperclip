@@ -786,6 +786,7 @@ describe("inbox helpers", () => {
         remoteIssues: [remoteMatch],
         issueFilters: {
           statuses: ["in_progress"],
+          excludeStatuses: [],
           priorities: [],
           assignees: [],
           creators: [],
@@ -796,6 +797,7 @@ describe("inbox helpers", () => {
           externalObjectStatuses: [],
           showAgentCreatedTasks: false,
         routineTasksOnly: false,
+        showChats: false,
         },
       }).map((issue) => issue.id),
     ).toEqual(["remote-match"]);
@@ -808,6 +810,7 @@ describe("inbox helpers", () => {
         remoteIssues: [remoteMatch],
         issueFilters: {
           statuses: [],
+          excludeStatuses: [],
           priorities: [],
           assignees: [],
           creators: [],
@@ -818,6 +821,7 @@ describe("inbox helpers", () => {
           externalObjectStatuses: [],
           showAgentCreatedTasks: false,
         routineTasksOnly: false,
+        showChats: false,
         },
       }),
     ).toEqual([]);
@@ -830,6 +834,7 @@ describe("inbox helpers", () => {
         remoteIssues: [remoteMatch],
         issueFilters: {
           statuses: [],
+          excludeStatuses: [],
           priorities: [],
           assignees: [],
           creators: [],
@@ -840,6 +845,7 @@ describe("inbox helpers", () => {
           externalObjectStatuses: [],
           showAgentCreatedTasks: false,
         routineTasksOnly: false,
+        showChats: false,
         },
       }),
     ).toEqual([]);
@@ -879,6 +885,7 @@ describe("inbox helpers", () => {
         remoteIssues: [failedMatch, freshMatch],
         issueFilters: {
           statuses: [],
+          excludeStatuses: [],
           priorities: [],
           assignees: [],
           creators: [],
@@ -889,6 +896,7 @@ describe("inbox helpers", () => {
           externalObjectStatuses: ["failed"],
           showAgentCreatedTasks: false,
         routineTasksOnly: false,
+        showChats: false,
         },
         issueFilterContext: {
           externalObjectSummaryByIssueId: summaries,
@@ -976,6 +984,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "resolved",
       issueFilters: {
         statuses: ["todo"],
+        excludeStatuses: [],
         priorities: ["high"],
         assignees: ["agent-1"],
         creators: ["user:user-1"],
@@ -987,6 +996,7 @@ describe("inbox helpers", () => {
         showAgentCreatedTasks: true,
         routineTasksOnly: false,
         updatedWithin: "3d",
+        showChats: false,
       },
     });
     saveInboxFilterPreferences("company-2", {
@@ -994,6 +1004,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "actionable",
       issueFilters: {
         statuses: ["done"],
+        excludeStatuses: [],
         priorities: [],
         assignees: [],
         creators: [],
@@ -1004,6 +1015,7 @@ describe("inbox helpers", () => {
         externalObjectStatuses: [],
         showAgentCreatedTasks: false,
         routineTasksOnly: false,
+        showChats: false,
       },
     });
 
@@ -1012,6 +1024,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "resolved",
       issueFilters: {
         statuses: ["todo"],
+        excludeStatuses: [],
         priorities: ["high"],
         assignees: ["agent-1"],
         creators: ["user:user-1"],
@@ -1025,6 +1038,7 @@ describe("inbox helpers", () => {
         updatedWithin: "3d",
         updatedFrom: null,
         updatedTo: null,
+        showChats: false,
       },
     });
     expect(loadInboxFilterPreferences("company-2")).toEqual({
@@ -1032,6 +1046,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "actionable",
       issueFilters: {
         statuses: ["done"],
+        excludeStatuses: [],
         priorities: [],
         assignees: [],
         creators: [],
@@ -1045,6 +1060,7 @@ describe("inbox helpers", () => {
         updatedWithin: null,
         updatedFrom: null,
         updatedTo: null,
+        showChats: false,
       },
     });
   });
@@ -1055,6 +1071,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "bogus",
       issueFilters: {
         statuses: ["todo", 123],
+        excludeStatuses: [],
         priorities: "high",
         assignees: ["agent-1"],
         creators: ["user:user-1", 42],
@@ -1071,6 +1088,7 @@ describe("inbox helpers", () => {
       allApprovalFilter: "all",
       issueFilters: {
         statuses: ["todo"],
+        excludeStatuses: [],
         priorities: [],
         assignees: ["agent-1"],
         creators: ["user:user-1"],
@@ -1084,6 +1102,7 @@ describe("inbox helpers", () => {
         updatedWithin: null,
         updatedFrom: null,
         updatedTo: null,
+        showChats: false,
       },
     });
   });
