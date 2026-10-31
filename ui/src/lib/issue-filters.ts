@@ -45,6 +45,8 @@ export type IssueFilterState = {
   updatedWithin?: IssueUpdatedWithin | null;
   updatedFrom?: string | null;
   updatedTo?: string | null;
+  /** Chats are issues hidden from lists by default; this surfaces them. */
+  showChats: boolean;
 };
 
 export type IssueUpdatedWithin = "24h" | "3d" | "7d" | "30d" | "custom";
@@ -64,6 +66,7 @@ export const defaultIssueFilterState: IssueFilterState = {
   updatedWithin: null,
   updatedFrom: null,
   updatedTo: null,
+  showChats: false,
 };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -272,6 +275,7 @@ export function normalizeIssueFilterState(value: unknown): IssueFilterState {
       : null,
     updatedFrom: normalizeLocalDate(candidate.updatedFrom),
     updatedTo: normalizeLocalDate(candidate.updatedTo),
+    showChats: candidate.showChats === true,
   };
 }
 
@@ -473,5 +477,6 @@ export function countActiveIssueFilters(
   if (state.externalObjectStatuses.length > 0) count += 1;
   if (state.updatedWithin) count += 1;
   if (enableAgentCreatedVisibilityFilter && state.showAgentCreatedTasks) count += 1;
+  if (enableAgentCreatedVisibilityFilter && state.showChats) count += 1;
   return count;
 }
