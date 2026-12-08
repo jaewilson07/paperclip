@@ -71,7 +71,7 @@ function ProjectChatsDialog({ companyId, projectId, projectName, onClose }: { co
       <DialogContent aria-describedby={undefined} className="gap-4 sm:max-w-md">
         <DialogTitle>Chats about {projectName}</DialogTitle>
         {chats.isPending ? <p role="status" className="text-sm text-muted-foreground">Loading chats…</p>
-          : chats.error ? <p role="alert" className="text-sm text-destructive">Couldn’t load chats. {describeError(chats.error)}</p>
+          : chats.error ? <p role="alert" className="text-sm text-destructive">Couldn’t load chats. {describeError(chats.error).body}</p>
           : chats.data.length === 0 ? <p className="text-sm text-muted-foreground">No chats for this project yet.</p>
           : <ul className="flex max-h-72 flex-col gap-1 overflow-y-auto">
             {chats.data.map((chat) => (
