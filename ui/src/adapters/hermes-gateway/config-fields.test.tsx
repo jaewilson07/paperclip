@@ -81,4 +81,48 @@ describe("HermesGatewayConfigFields", () => {
 
     expect(result.container.querySelector('button[aria-label="Show API key"]')).toBeTruthy();
   });
+
+  it("reads and writes model/provider inside payloadTemplate", () => {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const modelResult = renderFields({
+      config: {
+        payloadTemplate: { input: "wake up", model: "house", provider: "custom", trace: "keep-me" },
+      },
+    });
+    roots.push(modelResult.root);
+
+    const modelInput = modelResult.container.querySelector<HTMLInputElement>('input[placeholder="house"]');
+    const providerInput = modelResult.container.querySelector<HTMLInputElement>('input[placeholder="custom"]');
+    expect(modelInput?.value).toBe("house");
+    expect(providerInput?.value).toBe("custom");
+
+    act(() => {
+      setValue.call(modelInput, "gateway/qwen4-35b-a3b");
+      modelInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(modelResult.mark).toHaveBeenLastCalledWith("adapterConfig", "payloadTemplate", {
+      input: "wake up",
+      model: "gateway/qwen4-35b-a3b",
+      provider: "custom",
+      trace: "keep-me",
+    });
+
+    const providerResult = renderFields({
+      config: {
+        payloadTemplate: { input: "wake up", model: "house", provider: "custom", trace: "keep-me" },
+      },
+    });
+    roots.push(providerResult.root);
+    const providerInput2 = providerResult.container.querySelector<HTMLInputElement>('input[placeholder="custom"]');
+    act(() => {
+      setValue.call(providerInput2, "nous");
+      providerInput2!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(providerResult.mark).toHaveBeenLastCalledWith("adapterConfig", "payloadTemplate", {
+      input: "wake up",
+      model: "house",
+      provider: "nous",
+      trace: "keep-me",
+    });
+  });
 });
