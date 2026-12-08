@@ -78,7 +78,7 @@ function storedToken(): ToolMcpGatewayToken {
     clientLabel: "research-client",
     ownerNote: "",
     allowedActions: ["tools/list", "tools/call"],
-    expiresAt: "2026-12-01T00:00:00.000Z",
+    expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
     expiryOverrideReason: null,
     expiryOverrideByUserId: null,
     expiryOverrideByAgentId: null,
@@ -179,7 +179,7 @@ describe("ConnectClientDialog", () => {
     const copyButton = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Copy");
     if (!copyButton) throw new Error("snippet copy button missing");
     copyButton.click();
-    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(copyTextMock).toHaveBeenCalled());
 
     expect(copyTextMock).toHaveBeenCalledWith(expect.stringContaining('"Authorization": "Bearer pcgw_FULL_SECRET"'));
     expect(copyTextMock).toHaveBeenCalledWith(expect.stringContaining(

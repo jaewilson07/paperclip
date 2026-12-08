@@ -27,6 +27,7 @@ if (process.env.PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN) {
 }
 
 let outgoingHttpRequests = 0;
+const observedRequests: string[] = [];
 const sockets: Array<{ socket: Socket; database: boolean }> = [];
 channel("net.client.socket").subscribe(message => {
   const socket = (message as { socket: Socket }).socket;
@@ -37,7 +38,11 @@ function network() {
     databaseConnections: sockets.filter(entry => entry.database).length,
     nonDatabaseBytesWritten: sockets.filter(entry => !entry.database).reduce((sum, entry) => sum + entry.socket.bytesWritten, 0) };
 }
-const observeRequest = () => { outgoingHttpRequests++; };
+const observeRequest = (message: unknown) => {
+  outgoingHttpRequests++;
+  const request = (message as { request?: { method?: string; origin?: string; path?: string } }).request;
+  observedRequests.push(request ? `${request.method ?? "?"} ${request.origin ?? ""}${request.path ?? ""}` : "unknown request");
+};
 channel("undici:request:create").subscribe(observeRequest);
 channel("http.client.request.start").subscribe(observeRequest);
 
@@ -88,7 +93,7 @@ try {
         if (message.command === "drain") startTaskDrain({ purpose: "idle" });
         if (message.command === "resume") stopTaskDrain();
         if (fakeClock) mock.timers.tick(0);
-        process.send?.({ id: message.id, kind: "snapshot", idle: idleWorkSnapshot(), startup: getStartupRecoveryState(), outgoingHttpRequests, network: network(), incomingHttp: incomingHttp?.snapshot(), now: Date.now(), announcement: announcement?.snapshot(), managed: managedObservation?.(), workCapture: workCapture?.snapshot() });
+        process.send?.({ id: message.id, kind: "snapshot", idle: idleWorkSnapshot(), startup: getStartupRecoveryState(), outgoingHttpRequests, observedRequests, network: network(), incomingHttp: incomingHttp?.snapshot(), now: Date.now(), announcement: announcement?.snapshot(), managed: managedObservation?.(), workCapture: workCapture?.snapshot() });
       } else if (message.command === "prepareGitHub" || message.command === "settleGitHub") {
         const { prepareGitHubConfiguration, settleGitHubConfiguration } = await import("./github-configuration-producer.js");
         const input = message.github;

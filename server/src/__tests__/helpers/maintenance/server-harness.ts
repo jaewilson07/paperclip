@@ -44,7 +44,7 @@ export async function withMaintenanceProvider<T>(provider: HttpServer, run: (ori
   }
 }
 
-type Snapshot = { idle: { active: number; generation: number }; startup: { phase: string }; outgoingHttpRequests: number; network: { nonDatabaseConnections: number; databaseConnections: number; nonDatabaseBytesWritten: number }; now: number;
+type Snapshot = { idle: { active: number; generation: number }; startup: { phase: string }; outgoingHttpRequests: number; observedRequests?: string[]; network: { nonDatabaseConnections: number; databaseConnections: number; nonDatabaseBytesWritten: number }; now: number;
   incomingHttp: IncomingHttpSnapshot;
   managed?: { isCloudManaged: boolean; deploymentMode: string; storageProvider: string; apiActivityActive: boolean };
   workCapture?: IdleWorkCaptureSnapshot;
