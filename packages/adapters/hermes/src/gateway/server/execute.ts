@@ -394,16 +394,25 @@ function buildInput(ctx: AdapterExecutionContext, paperclipApiUrl: string | null
 function buildRunBody(ctx: AdapterExecutionContext, sessionKey: string | null): Record<string, unknown> {
   const paperclipApiUrl = nonEmpty(ctx.config.paperclipApiUrl);
   const payloadTemplate = parseObject(ctx.config.payloadTemplate);
-  const configuredInput = nonEmpty(payloadTemplate.input);
+  const configuredModel = nonEmpty(ctx.config.model);
+  const configuredProvider = nonEmpty(ctx.config.provider);
+  // Top-level adapter model/provider override the payload template so API and
+  // CLI writes behave exactly like the model fields in the agent config UI.
+  const payload: Record<string, unknown> = {
+    ...payloadTemplate,
+    ...(configuredModel ? { model: configuredModel } : {}),
+    ...(configuredProvider ? { provider: configuredProvider } : {}),
+  };
+  const configuredInput = nonEmpty(payload.input);
   const input = configuredInput && ctx.context.conversationMode === true
     ? `${configuredInput}\n\n${buildInput(ctx, paperclipApiUrl)}`
     : configuredInput ?? buildInput(ctx, paperclipApiUrl);
   const instructions =
     nonEmpty(ctx.config.instructions) ??
-    nonEmpty(payloadTemplate.instructions) ??
+    nonEmpty(payload.instructions) ??
     "Follow the Paperclip wake instructions exactly. Do not expose secrets in logs, comments, or final output.";
   return {
-    ...payloadTemplate,
+    ...payload,
     input,
     instructions,
     ...(sessionKey ? { session_id: sessionKey } : {}),

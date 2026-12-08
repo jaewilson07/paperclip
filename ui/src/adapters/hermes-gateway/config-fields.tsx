@@ -1,5 +1,5 @@
 import { configFieldsForSection } from "../config-sections";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import type { AdapterConfigFieldsProps, CreateConfigValues } from "../types";
 import {
@@ -105,7 +105,10 @@ export function HermesGatewayConfigFields({
   config,
   eff,
   mark,
+  models,
 }: AdapterConfigFieldsProps) {
+  const modelListId = useId();
+  const providerListId = useId();
   const storedApiKey = config.apiKey;
   const hasStoredApiKey = isSecretRef(storedApiKey) || typeof storedApiKey === "string";
   const editApiKeyValue = typeof storedApiKey === "string" ? String(eff("adapterConfig", "apiKey", storedApiKey)) : "";
@@ -129,6 +132,27 @@ export function HermesGatewayConfigFields({
     }
   };
 
+  // The gateway spreads payloadTemplate into POST /v1/runs, so the per-run
+  // model and provider live there rather than in Paperclip's local-only fields.
+  const rawPayload = isCreate
+    ? readCreateValue(values, "payloadTemplate", {})
+    : eff("adapterConfig", "payloadTemplate", config.payloadTemplate ?? {});
+  const payload = rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+    ? (rawPayload as Record<string, unknown>)
+    : {};
+  const model = typeof payload.model === "string" ? payload.model : "";
+  const provider = typeof payload.provider === "string" ? payload.provider : "";
+  const writePayloadValue = (key: "model" | "provider", value: string) => {
+    const next = { ...payload };
+    if (value.trim()) next[key] = value.trim();
+    else delete next[key];
+    if (isCreate) {
+      writeCreateValue(values, set, "payloadTemplate", next);
+    } else {
+      mark("adapterConfig", "payloadTemplate", next);
+    }
+  };
+
   const apiBaseUrl = String(readValue("apiBaseUrl", "") ?? "");
   const paperclipApiUrl = String(readValue("paperclipApiUrl", "") ?? "");
   const sessionKeyStrategy = String(readValue("sessionKeyStrategy", DEFAULT_SESSION_KEY_STRATEGY) ?? DEFAULT_SESSION_KEY_STRATEGY);
@@ -139,6 +163,16 @@ export function HermesGatewayConfigFields({
   const headers = isCreate
     ? String(readCreateValue(values, "headers", "") ?? "")
     : headersDraft;
+  const modelSuggestions = [...new Set(models.map((entry) => entry.id).filter(Boolean))];
+  const providerSuggestions = [
+    ...new Set([
+      "auto",
+      "custom",
+      "nous",
+      "openrouter",
+      ...modelSuggestions.map((id) => id.split("/")[0] ?? "").filter(Boolean),
+    ]),
+  ];
 
   return configFieldsForSection(section, (
     <>
@@ -162,6 +196,40 @@ export function HermesGatewayConfigFields({
         placeholder="Hermes API_SERVER_KEY, not PAPERCLIP_API_KEY"
         stored={!isCreate && hasStoredApiKey && !editApiKeyValue}
       />
+
+      <Field
+        label="Model"
+        hint="Model sent to Hermes POST /v1/runs. Leave blank to use the Hermes gateway's configured default."
+      >
+        <DraftInput
+          value={model}
+          onCommit={(v) => writePayloadValue("model", v)}
+          immediate
+          className={inputClass}
+          placeholder="house"
+          list={modelListId}
+        />
+        <datalist id={modelListId}>
+          {modelSuggestions.map((id) => <option key={id} value={id} />)}
+        </datalist>
+      </Field>
+
+      <Field
+        label="Provider"
+        hint="Provider sent with the model to Hermes POST /v1/runs, for example custom for a local gateway model or nous for Nous Portal."
+      >
+        <DraftInput
+          value={provider}
+          onCommit={(v) => writePayloadValue("provider", v)}
+          immediate
+          className={inputClass}
+          placeholder="custom"
+          list={providerListId}
+        />
+        <datalist id={providerListId}>
+          {providerSuggestions.map((id) => <option key={id} value={id} />)}
+        </datalist>
+      </Field>
 
       <Field
         label="Paperclip API URL"
