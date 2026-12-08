@@ -358,7 +358,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const after = await server.snapshot();
       expect(after.now - start).toBe(2 * 60 * 60_000);
       expect(server.proxy.queries.length).toBe(baseline);
-      expect(after.outgoingHttpRequests, JSON.stringify(after.observedRequests)).toBe(0);
+      expect(after.outgoingHttpRequests).toBe(0);
       expect(after.network.nonDatabaseConnections).toBe(0);
       expect(server.proxy.errors).toEqual([]);
       await writeFile(path.join(server.directory, "measurement.json"), JSON.stringify({ phase: "disabled-empty-boot-clock",
