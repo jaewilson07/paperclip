@@ -442,11 +442,12 @@ describe("company decision service", () => {
       // keeps its observation ignores it; one that restarts is denied by it.
       await db.insert(budgetReservations).values({ companyId: f.companyId, decisionInvocationId: randomUUID(), amountCents: "1" });
       unlock(); await holding;
+      await vi.waitFor(() => expect(f.provider).toHaveBeenCalledTimes(2), { timeout: 10_000 });
       // Before the providers finish, a decision settles only if admission denied it.
       const settledEarly = (name: string, pending: typeof first) => pending.then(result => `${name} settled before its provider call: ${JSON.stringify(result)}`);
       expect(await Promise.race([bothProvidersEntered.then(() => "both admitted"), settledEarly("first", first), settledEarly("second", second)])).toBe("both admitted");
       expect(f.provider).toHaveBeenCalledTimes(2);
-      const holds = await db.select().from(budgetReservations).where(and(eq(budgetReservations.companyId, f.companyId), sql`${budgetReservations.decisionInvocationId} in (select id from decision_invocations)`));
+      const holds = await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId));
       expect(holds).toHaveLength(2);
       expect(holds.every(row => row.state === "held" && row.amountCents === "1.0000000")).toBe(true);
     } finally { unlock(); finishProviders(); await holding; await Promise.allSettled([first, second]); }

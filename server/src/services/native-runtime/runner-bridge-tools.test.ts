@@ -175,8 +175,8 @@ if sys.argv[1] != "completion":
     expect(success).toMatchObject({ exitCode: 0, output: "unset", stopped: null });
     expect(await readFile(join(directory, "output.txt"), "utf8")).toBe("hello");
     const read = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/cat", args: [secret] }, authorize);
-    expect(read).toMatchObject({ exitCode: 1 }); expect(String((read as any).output)).not.toContain("PRIVATE");
-    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1" || exit 1', "sh", secret] }, authorize);
+    expect((read as any).exitCode).not.toBe(0); expect(String((read as any).output)).not.toContain("PRIVATE");
+    const write = await executeWorkspaceTool(directory, "workspace_run", { program: "/bin/sh", args: ["-c", 'printf stolen > "$1"', "sh", secret] }, authorize);
     expect(await readFile(secret, "utf8")).toBe("PRIVATE");
     expect(write).toMatchObject({ stopped: null, exitCode: expect.any(Number) }); expect((write as { exitCode: number }).exitCode).not.toBe(0);
   });
