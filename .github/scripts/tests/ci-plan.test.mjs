@@ -209,74 +209,12 @@ test("required aggregates reject omitted, failed and cancelled selected work", (
   }
 });
 
-test("the real routing step uses pinned trusted definitions and defaults to full on fetch failure", () => {
+test("the fork routing step uses local matrices instead of upstream plans", () => {
   const workflow = readFileSync(new URL(".github/workflows/ci-routing.yml", root), "utf8");
   const block = workflow.split("      - name: Plan affected CI tasks from trusted definitions\n")[1];
-  const shell = block.split("        run: |\n")[1].split("\n").map((line) => line.slice(10)).join("\n");
-  const directory = mkdtempSync(path.join(tmpdir(), "ci-routing-plan-"));
-  try {
-    const repository = path.join(directory, "source");
-    mkdirSync(repository);
-    const gitBin = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-    const git = (...args) => execFileSync(gitBin, args, { cwd: repository, encoding: "utf8" }).trim();
-    git("init", "-q", "-b", "main"); git("config", "user.name", "CI"); git("config", "user.email", "ci@example.invalid");
-    writeFileSync(path.join(repository, "base"), "base"); git("add", "."); git("commit", "-qm", "base");
-    git("checkout", "-qb", "pr");
-    mkdirSync(path.join(repository, "ui/src/components"), { recursive: true });
-    writeFileSync(path.join(repository, "ui/src/components/Sidebar.tsx"), "change");
-    git("add", "."); git("commit", "-qm", "PR");
-    const prHead = git("rev-parse", "HEAD");
-    git("checkout", "-q", "main");
-    writeFileSync(path.join(repository, "unrelated-master"), "already merged");
-    git("add", "."); git("commit", "-qm", "advance base");
-    const base = git("rev-parse", "HEAD");
-    git("merge", "--no-ff", "pr", "-m", "tested merge");
-    const merge = git("rev-parse", "HEAD");
-    writeFileSync(path.join(directory, "git"), `#!/usr/bin/env node
-const {spawnSync}=require('node:child_process');
-if(process.env.TEST_GIT_FAILURE==='true')process.exit(1);
-const args=process.argv.slice(2).map(a=>a==='https://github.com/paperclipai/paperclip.git'?process.env.TEST_GIT_REPOSITORY:a);
-const r=spawnSync(${JSON.stringify(gitBin)},args,{stdio:'inherit'});process.exit(r.status??1);
-`);
-    chmodSync(path.join(directory, "git"), 0o755);
-    const gh = path.join(directory, "gh");
-    writeFileSync(gh, `#!/usr/bin/env node
-const fs = require('node:fs'), path = require('node:path');
-const endpoint = process.argv.find(arg => arg.startsWith('/repos/'));
-if (endpoint?.endsWith('/git/ref/heads/master')) console.log('a'.repeat(40));
-else if (endpoint?.includes('/contents/')) {
-  if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
-  const [file, query] = endpoint.split('/contents/')[1].split('?');
-  if (query !== 'ref=' + 'a'.repeat(40)) process.exit(2);
-  process.stdout.write(fs.readFileSync(path.join(process.env.TEST_TRUSTED_ROOT, file)));
-}
-else process.exit(3);
-`);
-    chmodSync(gh, 0o755);
-    for (const overrides of [{}, { TEST_FETCH_FAILURE: "true" }, { TEST_GIT_FAILURE: "true" }, { PROFILE_CI: "true" }, { STACK_JSON: "{}" }, { FULL_CI: "false" }]) {
-      const output = path.join(directory, "output");
-      writeFileSync(output, "");
-      const result = spawnSync("bash", ["-c", shell], { encoding: "utf8", env: {
-        ...process.env, PATH: `${directory}:${process.env.PATH}`, TEST_TRUSTED_ROOT: root.pathname,
-        RUNNER_TEMP: directory, FULL_CI: "true", PROFILE_CI: "false", FORCE_FULL_CI: "false",
-        CI_INCREMENTAL_MODE: "enabled", STACK_JSON: "null", EVENT_BASE_SHA: "b".repeat(40), EVENT_HEAD_SHA: prHead, EVENT_MERGE_SHA: merge,
-        TEST_GIT_REPOSITORY: repository,
-        GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: "", ...overrides,
-      } });
-      assert.equal(result.status, 0, result.stderr);
-      const value = readFileSync(output, "utf8").trim();
-      if (overrides.TEST_FETCH_FAILURE || overrides.TEST_GIT_FAILURE || overrides.FULL_CI === "false") assert.equal(value, "plan=");
-      else {
-        assert.notEqual(value, "plan=", `${JSON.stringify(overrides)}: ${result.stderr}`);
-        const resultPlan = JSON.parse(value.slice("plan=".length));
-        assert.equal(resultPlan.jobs.general_tests.selected, overrides.PROFILE_CI || overrides.STACK_JSON ? 19 : 2);
-        assert.equal(resultPlan.diff.base, base);
-        assert.deepEqual(resultPlan.changed, ["ui/src/components/Sidebar.tsx"]);
-      }
-    }
-  } finally { rmSync(directory, { recursive: true, force: true }); }
+  assert.match(block, /echo 'plan=' >> "\$GITHUB_OUTPUT"/);
+  assert.doesNotMatch(block, /paperclipai\/paperclip\/git\/ref\/heads\/master/);
 });
-
 
 test("audited prose does not widen source selection, but guidance still runs its uncached guard", () => {
   const source = "ui/src/components/Sidebar.tsx";
