@@ -974,7 +974,10 @@ export async function createApp(
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   const voiceEngines = voiceEnginesFromEnv();
   // Startup probe only: a failure must never become an unhandled rejection that kills the server.
-  void logVoiceReachability(voiceEngines, logger).catch((err) => logger.warn({ err }, "voice gateway reachability probe failed"));
+  // Hermetic test harnesses disable it so an idle boot makes no outbound request.
+  if (process.env.PAPERCLIP_VOICE_STARTUP_PROBE_DISABLED !== "1") {
+    void logVoiceReachability(voiceEngines, logger).catch((err) => logger.warn({ err }, "voice gateway reachability probe failed"));
+  }
   api.use(voiceRoutes(voiceEngines));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db));
