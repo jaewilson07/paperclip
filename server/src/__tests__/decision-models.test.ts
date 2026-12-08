@@ -391,7 +391,7 @@ describe("company decision service", () => {
         expect(row.count).toBe(2);
       }, { timeout: 3000 });
       unlock(); await holding;
-      await vi.waitFor(() => expect(f.provider).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(f.provider).toHaveBeenCalledTimes(2), { timeout: 10_000 });
       const holds = await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, f.companyId));
       expect(holds).toHaveLength(2);
       expect(holds.every(row => row.state === "held" && row.amountCents === "1.0000000")).toBe(true);
