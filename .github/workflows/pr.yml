@@ -14,9 +14,9 @@ permissions:
 jobs:
   ci:
     if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci'
-    # Master requires CODEOWNERS review for .github/**, including this workflow.
-    # The AWS runner group permits pr-trusted.yml@refs/heads/master.
-    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+    # Fork: run the fork's own pr-trusted.yml so CI matches the fork's code.
+    # Upstream's pr-trusted.yml@master is newer than this fork and calls scripts it lacks.
+    uses: ./.github/workflows/pr-trusted.yml
 
   # Single required-check rollup for safe_merge (see DAT-1608 ci-ok precedent).
   # `ci` is the reusable workflow that runs verify and e2e, so its result
