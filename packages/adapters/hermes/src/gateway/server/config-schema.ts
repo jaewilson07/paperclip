@@ -21,6 +21,18 @@ export function getConfigSchema(): AdapterConfigSchema {
         meta: { secret: true },
       },
       {
+        key: "model",
+        label: "Model",
+        type: "text",
+        hint: "Optional model override sent to POST /v1/runs, for example house or moonshotai/kimi-k3. Leave blank to use the gateway default.",
+      },
+      {
+        key: "provider",
+        label: "Provider",
+        type: "text",
+        hint: "Optional provider override sent with the model, for example custom or nous.",
+      },
+      {
         key: INSECURE_REMOTE_HTTP_ESCAPE_HATCH,
         label: "Dangerously allow remote HTTP",
         type: "toggle",
