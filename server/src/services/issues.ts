@@ -8342,13 +8342,6 @@ export function issueService(db: Db) {
           conditions.push(issueKvLabelFilterCondition(expr));
         }
       }
-      if (filters?.chat === "only") conditions.push(isNotNull(issues.conversationAgentId));
-      if (!filters?.q?.trim() && !filters?.issueIds) {
-        if (!filters?.chat) conditions.push(isNull(issues.conversationAgentId));
-        if (!filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-          conditions.push(nonIdleSlackIssueCondition());
-        }
-      }
       const inboxArchive = filters?.inboxArchive;
       const archivedCondition = inboxArchive
         ? sql<boolean>`NOT (${inboxVisibleForUserCondition(companyId, inboxArchive.userId)})`
@@ -8801,10 +8794,6 @@ export function issueService(db: Db) {
       if (creationCondition) conditions.push(creationCondition);
       const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
-      if (filters?.chat === "only") conditions.push(isNotNull(issues.conversationAgentId));
-      if (!filters?.q?.trim()) {
-        if (!filters?.chat) conditions.push(isNull(issues.conversationAgentId));
-      }
       if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
         conditions.push(nonIdleSlackIssueCondition());
       }
