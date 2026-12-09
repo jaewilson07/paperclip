@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { compactHostedEntries, comparisonPaths, HOSTED_SHARD_COUNTS, planSummary, planTasks } from "../ci-plan.mjs";
 import { mergeDiff } from "../ci-diff.mjs";
@@ -416,9 +417,9 @@ test("local planner reads a real Git rename and handles a missing revision conse
     mkdirSync(path.join(directory, "releases"));
     git("mv", "packages/shared/src/input.ts", "releases/v1.md"); git("commit", "-qm", "rename");
     for (const revision of [base, "missing-revision"]) {
-      const result = spawnSync(process.execPath, [new URL("../ci-plan.mjs", import.meta.url).pathname, revision], {
+      const result = spawnSync(process.execPath, [fileURLToPath(new URL("../ci-plan.mjs", import.meta.url)), revision], {
         cwd: directory, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "", GITHUB_STEP_SUMMARY: "",
-          CI_TASK_CONFIG: new URL("turbo.json", root).pathname, CI_TASK_MATRIX: new URL(".github/ci-task-matrix.json", root).pathname },
+          CI_TASK_CONFIG: fileURLToPath(new URL("turbo.json", root)), CI_TASK_MATRIX: fileURLToPath(new URL(".github/ci-task-matrix.json", root)) },
       });
       assert.equal(result.status, 0, result.stderr);
       const resultPlan = JSON.parse(result.stdout);
@@ -496,10 +497,13 @@ test("pr-trusted skips pnpm/action-setup only when pre-baked pnpm matches packag
       return { env: readFileSync(envFile, "utf8"), path: readFileSync(pathFile, "utf8"), out: readFileSync(outFile, "utf8").trim() };
     };
     const home = path.join(dir, "home");
+    const bashBinDir = spawnSync("bash", ["-c", 'printf "%s" "$HOME/setup-pnpm/node_modules/.bin"'], {
+      encoding: "utf8", env: { ...process.env, HOME: home },
+    }).stdout.trim();
     const hit = run({ packageManager: "pnpm@9.15.4" }, home);
     assert.equal(hit.out, "hit=true");
-    assert.equal(hit.env.trim(), `PNPM_HOME=${binDir}`);
-    assert.equal(hit.path.trim(), binDir);
+    assert.equal(hit.env.trim(), `PNPM_HOME=${bashBinDir}`);
+    assert.equal(hit.path.trim(), bashBinDir);
     assert.equal(run({ packageManager: "pnpm@9.15.4+sha512.abc" }, home).out, "hit=true");
     const bumped = run({ packageManager: "pnpm@9.15.5" }, home);
     assert.equal(bumped.out, "hit=false");

@@ -33,7 +33,10 @@ vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIs
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "user-1", loaded: true }) }));
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: route.streamlined }) }));
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({ useCombinedInboxTasksEnabled: () => ({ enabled: false }) }));
-vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
+vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({
+  useShowAgentCreatedTasks: () => false,
+  useShowChats: () => false,
+}));
 vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
 vi.mock("@/context/DesignSandboxContext", () => ({ useDesignSandbox: () => false }));
 vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));

@@ -1,0 +1,5 @@
+{
+  "repository": "https://github.com/paperclipai/paperclip",
+  "commit": "33b20995ad8088b08a4767acdd70f7fef4cf37d1",
+  "note": "Migrations already present at this upstream commit ship in a released upstream version. The PR policy treats them as prior schema during a fork sync instead of re-classifying each one as a fork-authored addition. Fork migrations added after this commit are still checked."
+}

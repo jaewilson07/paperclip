@@ -13,7 +13,10 @@ vi.mock("@/api/issues", () => ({ issuesApi: api }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
 vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: () => {} }) }));
 vi.mock("@/hooks/useStreamlinedUiEnabled", () => ({ useStreamlinedUiEnabled: () => ({ enabled: settings.streamlined }) }));
-vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
+vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({
+  useShowAgentCreatedTasks: () => false,
+  useShowChats: () => false,
+}));
 vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
 vi.mock("@/hooks/useIssueRowDetails", () => ({ useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue }) }));
 vi.mock("@/lib/router", () => ({ useNavigate: () => settings.navigate, Link: ({ children }: { children: ReactNode }) => <a>{children}</a> }));
@@ -103,4 +106,28 @@ it.each([
   expect(titles()).toHaveLength(3);
   expect(titles()).toContain("Later supplied task");
   expect(api.listCompact).not.toHaveBeenCalled();
+});
+
+it("hides done and cancelled tasks by default, then restores them with All", async () => {
+  settings.streamlined = false;
+  const { createIssue } = await vi.importActual<typeof import("../../storybook/fixtures/paperclipData")>("../../storybook/fixtures/paperclipData");
+  await render([
+    createIssue({ id: "open", companyId: "company-1", title: "Open task", status: "todo", parentId: null }),
+    createIssue({ id: "closed", companyId: "company-1", title: "Closed task", status: "done", parentId: null }),
+    createIssue({ id: "dropped", companyId: "company-1", title: "Dropped task", status: "cancelled", parentId: null }),
+  ]);
+
+  expect(titles()).toEqual(["Open task"]);
+
+  const filterButton = [...document.body.querySelectorAll("button")]
+    .find((button) => button.getAttribute("title") === "Filter");
+  expect(filterButton).toBeDefined();
+  await act(async () => filterButton!.click());
+
+  const allPreset = [...document.body.querySelectorAll("button")]
+    .find((button) => button.textContent === "All");
+  expect(allPreset).toBeDefined();
+  await act(async () => allPreset!.click());
+
+  expect(titles()).toEqual(expect.arrayContaining(["Open task", "Closed task", "Dropped task"]));
 });

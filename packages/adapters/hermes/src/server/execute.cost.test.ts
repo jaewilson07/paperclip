@@ -12,22 +12,31 @@ describe("Hermes cost parsing (real capture process)", () => {
   let dir: string;
   let command: string;
   let capturePath: string;
+  let nodeOptions: string | undefined;
 
   beforeEach(async () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-cost-"));
-    command = path.join(dir, "hermes.cjs");
+    const isWindows = process.platform === "win32";
+    const scriptPath = path.join(dir, "hermes.cjs");
+    command = isWindows ? process.execPath : scriptPath;
+    if (isWindows) nodeOptions = `--require=${scriptPath.replace(/\\/g, "/")}`;
     capturePath = path.join(dir, "invocations.jsonl");
-    await fs.writeFile(command, `#!${process.execPath}
-const fs = require("node:fs");
-fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({ args: process.argv.slice(2) }) + "\\n");
+    await fs.writeFile(scriptPath, `${isWindows ? "" : `#!${process.execPath}\n`}const fs = require("node:fs");
+const args = ${isWindows ? "process.argv.slice(1)" : "process.argv.slice(2)"};
+fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({ args }) + "\\n");
 if (process.env.FIXTURE_STDOUT) console.log(process.env.FIXTURE_STDOUT);
 console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
+${isWindows ? "process.exit(0);" : ""}
 `, { mode: 0o700 });
   });
 
   afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
+
+  function fixtureEnv(env: Record<string, string>): Record<string, string> {
+    return nodeOptions ? { ...env, NODE_OPTIONS: nodeOptions } : env;
+  }
 
   function context(stdout: string, overrides: Partial<AdapterExecutionContext> = {}): AdapterExecutionContext {
     return {
@@ -39,7 +48,7 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
       runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: "task-synthetic" },
       config: {
         hermesCommand: command, provider: "openrouter", model: "fixture-model", cwd: dir,
-        env: { CAPTURE_PATH: capturePath, FIXTURE_STDOUT: stdout }, timeoutSec: 10, graceSec: 1,
+        env: fixtureEnv({ CAPTURE_PATH: capturePath, FIXTURE_STDOUT: stdout }), timeoutSec: 10, graceSec: 1,
       },
       context: {
         issueId: "task-synthetic",

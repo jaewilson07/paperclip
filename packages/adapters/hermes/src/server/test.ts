@@ -21,6 +21,28 @@ import { resolveHermesCommand } from "./execute.js";
 
 const execFileAsync = promisify(execFile);
 
+function quoteForCmd(arg: string): string {
+  if (!arg.length) return '""';
+  const escaped = arg.replace(/"/g, '""');
+  return /[\s"&<>|^()]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+async function execConfiguredCommand(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout: number; maxBuffer?: number },
+): Promise<{ stdout: string; stderr: string }> {
+  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command)) {
+    const commandLine = [command, ...args].map(quoteForCmd).join(" ");
+    return execFileAsync(
+      process.env.ComSpec || "cmd.exe",
+      ["/d", "/s", "/c", commandLine],
+      options,
+    ) as Promise<{ stdout: string; stderr: string }>;
+  }
+  return execFileAsync(command, args, options) as Promise<{ stdout: string; stderr: string }>;
+}
+
 function asString(v: unknown): string | undefined {
   return typeof v === "string" ? v : undefined;
 }
@@ -34,7 +56,7 @@ async function checkCliInstalled(
 ): Promise<AdapterEnvironmentCheck | null> {
   try {
     // Try to run the command to see if it exists
-    await execFileAsync(command, ["--version"], { timeout: 10_000 });
+    await execConfiguredCommand(command, ["--version"], { timeout: 10_000 });
     return null; // OK — it ran successfully
   } catch (err: unknown) {
     const e = err as NodeJS.ErrnoException;
@@ -56,7 +78,7 @@ async function checkCliVersion(
   command: string,
 ): Promise<AdapterEnvironmentCheck | null> {
   try {
-    const { stdout } = await execFileAsync(command, ["--version"], {
+    const { stdout } = await execConfiguredCommand(command, ["--version"], {
       timeout: 10_000,
     });
     const version = stdout.trim();
@@ -374,7 +396,7 @@ export async function testEnvironment(
       const provider = asString(config.provider);
       if (provider && provider !== "auto") args.push("--provider", provider);
       try {
-        const { stdout } = await execFileAsync(command, args, {
+        const { stdout } = await execConfiguredCommand(command, args, {
           env, cwd: asString(config.cwd), timeout: 45_000, maxBuffer: 1024 * 1024,
         });
         if (!/\bhello\b/i.test(stdout)) throw new Error("No hello response");

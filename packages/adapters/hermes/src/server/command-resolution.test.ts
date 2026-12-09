@@ -7,6 +7,25 @@ import { HERMES_CLI } from "../shared/constants.js";
 import { execute, resolveHermesCommand } from "./execute.js";
 import { testEnvironment } from "./test.js";
 
+async function writeFakeCli(
+  tempDir: string,
+  name: string,
+  scripts: { posix: string; windows: string },
+): Promise<string> {
+  if (process.platform !== "win32") {
+    const cliPath = path.join(tempDir, name);
+    await writeFile(cliPath, scripts.posix, "utf8");
+    await chmod(cliPath, 0o755);
+    return cliPath;
+  }
+
+  const scriptPath = path.join(tempDir, `${name}.cjs`);
+  const cliPath = path.join(tempDir, `${name}.cmd`);
+  await writeFile(scriptPath, scripts.windows, "utf8");
+  await writeFile(cliPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+  return cliPath;
+}
+
 test("resolveHermesCommand prefers hermesCommand over command", () => {
   expect(resolveHermesCommand({ hermesCommand: "hermes_maximus", command: "hermes_backup" }))
     .toBe("hermes_maximus");
@@ -19,16 +38,12 @@ test("resolveHermesCommand falls back to command before default hermes binary", 
 
 test("testEnvironment accepts config.command when hermesCommand is absent", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "hermes-command-resolution-"));
-  const cliPath = path.join(tempDir, "fake-hermes");
+  const cliPath = await writeFakeCli(tempDir, "fake-hermes", {
+    posix: "#!/bin/sh\necho fake-hermes 1.2.3\n",
+    windows: "console.log('fake-hermes 1.2.3');\n",
+  });
 
   try {
-    await writeFile(
-      cliPath,
-      "#!/bin/sh\necho fake-hermes 1.2.3\n",
-      "utf8",
-    );
-    await chmod(cliPath, 0o755);
-
     const result = await testEnvironment({
       companyId: "company-test",
       adapterType: "hermes_local",
@@ -49,23 +64,36 @@ test("testEnvironment accepts config.command when hermesCommand is absent", asyn
 
 test("execute renders prompt API base from adapter env PAPERCLIP_API_URL", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "hermes-prompt-api-url-"));
-  const cliPath = path.join(tempDir, "fake-hermes");
   const argvPath = path.join(tempDir, "argv.txt");
   const originalApiUrl = process.env.PAPERCLIP_API_URL;
+  const isWindows = process.platform === "win32";
 
   try {
     process.env.PAPERCLIP_API_URL = "https://public.example.com/api";
-    await writeFile(
-      cliPath,
-      [
-        "#!/bin/sh",
-        `printf '%s\\n' "$@" > ${JSON.stringify(argvPath)}`,
-        "printf 'done\\n\\nsession_id: test-session\\n'",
+    let cliPath: string;
+    let nodeOptions: string | undefined;
+    if (isWindows) {
+      const preloadPath = path.join(tempDir, "capture-argv.cjs");
+      cliPath = process.execPath;
+      nodeOptions = `--require=${preloadPath.replace(/\\/g, "/")}`;
+      await writeFile(preloadPath, [
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(argvPath)}, process.argv.slice(1).join("\\n") + "\\n");`,
+        'console.log("done\\n\\nsession_id: test-session");',
+        "process.exit(0);",
         "",
-      ].join("\n"),
-      "utf8",
-    );
-    await chmod(cliPath, 0o755);
+      ].join("\n"), "utf8");
+    } else {
+      cliPath = await writeFakeCli(tempDir, "fake-hermes", {
+        posix: [
+          "#!/bin/sh",
+          `printf '%s\\n' "$@" > ${JSON.stringify(argvPath)}`,
+          "printf 'done\\n\\nsession_id: test-session\\n'",
+          "",
+        ].join("\n"),
+        windows: "",
+      });
+    }
 
     await execute({
       runId: "run-test",
@@ -78,6 +106,7 @@ test("execute renders prompt API base from adapter env PAPERCLIP_API_URL", async
         hermesCommand: cliPath,
         env: {
           PAPERCLIP_API_URL: { type: "plain", value: "http://127.0.0.1:3101" },
+          ...(nodeOptions ? { NODE_OPTIONS: nodeOptions } : {}),
         },
       },
       runtime: {},
@@ -99,10 +128,18 @@ test("execute renders prompt API base from adapter env PAPERCLIP_API_URL", async
 
 test("managed connections probe the selected environment without falling back to host keys", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "hermes-managed-probe-"));
-  const cliPath = path.join(tempDir, "fake-hermes");
   try {
-    await writeFile(cliPath, '#!/bin/sh\n[ "$HERMES_HOME" = "' + tempDir + '" ] || exit 1\n[ "$OPENAI_API_KEY" = "selected-key" ] || exit 1\n[ "$ANTHROPIC_API_KEY" = "" ] || exit 1\n[ "$1" = "chat" ] || exit 1\necho hello\n');
-    await chmod(cliPath, 0o755);
+    const cliPath = await writeFakeCli(tempDir, "fake-hermes", {
+      posix: '#!/bin/sh\n[ "$HERMES_HOME" = "' + tempDir + '" ] || exit 1\n[ "$OPENAI_API_KEY" = "selected-key" ] || exit 1\n[ "$ANTHROPIC_API_KEY" = "" ] || exit 1\n[ "$1" = "chat" ] || exit 1\necho hello\n',
+      windows: [
+        `if (process.env.HERMES_HOME !== ${JSON.stringify(tempDir)}) process.exit(1);`,
+        'if (process.env.OPENAI_API_KEY !== "selected-key") process.exit(1);',
+        'if ((process.env.ANTHROPIC_API_KEY ?? "") !== "") process.exit(1);',
+        'if (process.argv[2] !== "chat") process.exit(1);',
+        'console.log("hello");',
+        "",
+      ].join("\n"),
+    });
     const config = { command: cliPath, managedAiRouting: true, model: "custom/model", provider: "auto", env: { HERMES_HOME: tempDir, OPENAI_API_KEY: "selected-key", ANTHROPIC_API_KEY: "" } };
     const passed = await testEnvironment({ companyId: "test", adapterType: "hermes_local", config });
     expect(passed.status).toBe("pass");

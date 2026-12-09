@@ -1,0 +1,3 @@
+-- paperclip:migration-compat online_compatible: Relaxes the conversation identity key from unique to non-unique on the same columns; every write the previous release can make still satisfies the old uniqueness, so the replacement index remains compatible. The drop and rebuild share one transaction, briefly taking the issues write lock for one index build; non-unique rows are intentional multi-chat behavior.
+DROP INDEX "issues_conversation_identity_idx";--> statement-breakpoint
+CREATE INDEX "issues_conversation_identity_idx" ON "issues" USING btree ("company_id","conversation_agent_id","conversation_user_id");

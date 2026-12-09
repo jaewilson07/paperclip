@@ -23,6 +23,7 @@ import {
 
 const migrationsDir = fileURLToPath(new URL("../src/migrations", import.meta.url));
 const executorPath = fileURLToPath(new URL("../src/client.ts", import.meta.url));
+const upstreamSyncPath = fileURLToPath(new URL("../../../.github/upstream-sync.json", import.meta.url));
 
 function journalFiles(): string[] {
   const journal = JSON.parse(readFileSync(path.join(migrationsDir, "meta", "_journal.json"), "utf8")) as {
@@ -46,8 +47,45 @@ function git(args: string[]): string | null {
   }
 }
 
+/**
+ * A fork sync imports many migrations that already shipped upstream. Reuse the
+ * upstream commit recorded in .github/upstream-sync.json as the compatibility
+ * baseline so only fork-authored migrations added after it are re-classified.
+ * Migrations already merged into the target branch remain prior history too.
+ */
+function upstreamBaseline(): { base: string; prior: string[]; files: string[] } | null {
+  let commit: unknown;
+  try {
+    commit = (JSON.parse(readFileSync(upstreamSyncPath, "utf8")) as { commit?: unknown }).commit;
+  } catch {
+    return null;
+  }
+  if (typeof commit !== "string" || !/^[0-9a-f]{40}$/i.test(commit)) return null;
+  if (git(["merge-base", "--is-ancestor", commit, "HEAD"]) === null) return null;
+  const listed = git(["ls-tree", "--name-only", commit]);
+  if (!listed?.includes(".sql")) return null;
+  const upstream = new Set(listed.split("\n").filter((file) => file.endsWith(".sql")));
+  const merged = new Set<string>();
+  for (const ref of ["origin/master", "master"]) {
+    const baseListed = git(["ls-tree", "--name-only", ref]);
+    if (baseListed === null) continue;
+    for (const file of baseListed.split("\n")) if (file.endsWith(".sql")) merged.add(file);
+    break;
+  }
+  const journal = journalFiles();
+  return {
+    base: commit,
+    prior: journal.filter((file) => upstream.has(file) || merged.has(file)),
+    files: journal.filter((file) => !upstream.has(file) && !merged.has(file)),
+  };
+}
+
 /** Journal migrations split by whether the merge base has them, or null without git history. */
 function migrationsAddedSince(requestedBase: string | null): { base: string; prior: string[]; files: string[] } | null {
+  if (!requestedBase) {
+    const baseline = upstreamBaseline();
+    if (baseline) return baseline;
+  }
   for (const ref of requestedBase ? [requestedBase] : ["origin/master", "master"]) {
     const base = git(["merge-base", "HEAD", ref])?.trim();
     if (!base) continue;

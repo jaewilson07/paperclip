@@ -150,6 +150,7 @@ export function surfaceScopeCondition(filters?: {
   assigneeUserId?: string;
   touchedByUserId?: string;
   unreadForUserId?: string;
+  chat?: "include" | "only";
 }): { scopes: IssueScope[]; condition: SQL | undefined } {
   const scopes = parseScopeFilter(filters?.scope);
   if (scopes.length > 0) {
@@ -164,15 +165,21 @@ export function surfaceScopeCondition(filters?: {
       condition: and(ne(issues.scope, "chat"), isNull(issues.conversationAgentId))!,
     };
   }
+  if (filters?.chat === "only") {
+    return { scopes, condition: isNotNull(issues.conversationAgentId) };
+  }
   if (!filters?.q?.trim() && !filters?.issueIds) {
     const mineUserId =
       filters?.assigneeUserId?.trim() ||
       filters?.touchedByUserId?.trim() ||
       filters?.unreadForUserId?.trim() ||
       undefined;
+    const ambient = nonChatAndPassiveChannelCondition(filters?.companyId, mineUserId);
     return {
       scopes,
-      condition: nonChatAndPassiveChannelCondition(filters?.companyId, mineUserId),
+      condition: filters?.chat === "include"
+        ? or(ambient, isNotNull(issues.conversationAgentId))!
+        : ambient,
     };
   }
   return { scopes, condition: undefined };

@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const MIGRATIONS_DIRECTORY = 'packages/db/src/migrations/';
 const MIGRATION_FILE_PATTERN = /^packages\/db\/src\/migrations\/(\d{4})_[^/]+\.sql$/;
+const SHA_PATTERN = /^[0-9a-f]{40}$/i;
+const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 function parseMigration(file) {
   const match = file.match(MIGRATION_FILE_PATTERN);
@@ -96,9 +98,62 @@ export async function checkMigrationCompatibility(migrations, { priorMigrationSq
 }
 
 function gitPaths(args) {
-  return execFileSync('git', args, { encoding: 'utf8' })
+  return execFileSync('git', args, { encoding: 'utf8', cwd: REPO_ROOT })
     .split('\0')
     .filter(Boolean);
+}
+
+function gitTreeBlobs(ref) {
+  const output = execFileSync(
+    'git',
+    ['ls-tree', '-r', '-z', ref, '--', MIGRATIONS_DIRECTORY],
+    { encoding: 'utf8', cwd: REPO_ROOT, maxBuffer: 64 * 1024 * 1024 },
+  );
+  const blobs = new Map();
+  for (const record of output.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t');
+    if (tab === -1) continue;
+    const meta = record.slice(0, tab).split(' ');
+    blobs.set(record.slice(tab + 1), meta[2]);
+  }
+  return blobs;
+}
+
+/**
+ * During a fork sync the PR appears to add every upstream migration that the
+ * old fork base did not have. Those migrations have already shipped upstream;
+ * trust only files whose blob still matches the recorded upstream commit.
+ */
+function trustedUpstreamAdditions(headSha, prMigrationFiles) {
+  const configPath = fileURLToPath(new URL('../upstream-sync.json', import.meta.url));
+  let commit;
+  try {
+    commit = JSON.parse(readFileSync(configPath, 'utf8')).commit;
+  } catch {
+    return { commit: null, additions: [], baselineFiles: new Set(), headFiles: new Set() };
+  }
+  if (typeof commit !== 'string' || !SHA_PATTERN.test(commit)) {
+    return { commit: null, additions: [], baselineFiles: new Set(), headFiles: new Set() };
+  }
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', commit, headSha], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+    });
+  } catch {
+    return { commit: null, additions: [], baselineFiles: new Set(), headFiles: new Set() };
+  }
+  const baselineBlobs = gitTreeBlobs(commit);
+  const headBlobs = gitTreeBlobs(headSha);
+  const additions = prMigrationFiles.filter(
+    (file) => baselineBlobs.has(file) && baselineBlobs.get(file) === headBlobs.get(file),
+  );
+  return {
+    commit,
+    additions,
+    baselineFiles: new Set(baselineBlobs.keys()),
+    headFiles: new Set(headBlobs.keys()),
+  };
 }
 
 function escapeWorkflowCommand(message) {
@@ -110,8 +165,7 @@ function escapeWorkflowCommand(message) {
 
 async function main() {
   const [baseSha, headSha] = process.argv.slice(2);
-  const shaPattern = /^[0-9a-f]{40}$/i;
-  if (!shaPattern.test(baseSha ?? '') || !shaPattern.test(headSha ?? '')) {
+  if (!SHA_PATTERN.test(baseSha ?? '') || !SHA_PATTERN.test(headSha ?? '')) {
     console.error('Usage: check-pr-migration-order.mjs <40-character base SHA> <40-character head SHA>');
     process.exit(2);
   }
@@ -123,7 +177,36 @@ async function main() {
     'diff', '--name-only', '--diff-filter=A', '-z', `${baseSha}...${headSha}`, '--',
     MIGRATIONS_DIRECTORY,
   ]).filter((file) => file.endsWith('.sql'));
-  const result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles);
+  const trusted = prMigrationFiles.length > 0
+    ? trustedUpstreamAdditions(headSha, prMigrationFiles)
+    : { commit: null, additions: [], baselineFiles: new Set(), headFiles: new Set() };
+  let orderBaseMigrationFiles = baseMigrationFiles;
+  if (trusted.commit) {
+    const trustedAdditionSet = new Set(trusted.additions);
+    const trustedNumbers = new Set(
+      prMigrationFiles
+        .filter((file) => trustedAdditionSet.has(file))
+        .map((file) => parseMigration(file)?.number)
+        .filter((number) => number !== undefined),
+    );
+    const replacedForkMigrations = baseMigrationFiles.filter((file) => {
+      const parsed = parseMigration(file);
+      return parsed
+        && !trusted.baselineFiles.has(file)
+        && !trusted.headFiles.has(file)
+        && trustedNumbers.has(parsed.number);
+    });
+    if (replacedForkMigrations.length > 0) {
+      orderBaseMigrationFiles = baseMigrationFiles.filter(
+        (file) => !replacedForkMigrations.includes(file),
+      );
+      console.log(
+        `Allowing ${replacedForkMigrations.length} fork-local migration(s) replaced by ` +
+          `same-numbered upstream migration(s) at ${trusted.commit.slice(0, 12)}.`,
+      );
+    }
+  }
+  const result = checkMigrationOrder(orderBaseMigrationFiles, prMigrationFiles);
 
   if (!result.passed) {
     console.error(
@@ -135,19 +218,43 @@ async function main() {
   console.log(result.message);
 
   if (prMigrationFiles.length === 0) return;
+  if (trusted.commit) {
+    console.log(
+      `Trusted upstream baseline ${trusted.commit.slice(0, 12)} accounts for ` +
+        `${trusted.additions.length} of ${prMigrationFiles.length} added migration file(s).`,
+    );
+  }
+  const compatibilityFiles = prMigrationFiles.filter((file) => !trusted.additions.includes(file));
+  if (compatibilityFiles.length === 0) {
+    console.log('Every new migration already ships at the trusted upstream baseline.');
+    return;
+  }
+
+  const readAt = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], {
+    encoding: 'utf8',
+    cwd: REPO_ROOT,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const baseMigrationSet = new Set(baseMigrationFiles);
+  const priorFiles = [...new Set([...baseMigrationFiles, ...trusted.additions])].sort();
+  const priorMigrationSql = priorFiles.flatMap((file) => {
+    const ref = baseMigrationSet.has(file) ? baseSha : headSha;
+    try {
+      return [readAt(ref, file)];
+    } catch {
+      return [];
+    }
+  });
   // The checkout is the merge of the PR into the target branch, so it holds
   // the target branch's migrations and the migrator source.
-  const root = fileURLToPath(new URL('../../', import.meta.url));
   const compatibility = await checkMigrationCompatibility(
-    [...prMigrationFiles].sort().map((file) => ({
+    [...compatibilityFiles].sort().map((file) => ({
       fileName: file,
-      sql: execFileSync('git', ['show', `${headSha}:${file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }),
+      sql: readAt(headSha, file),
     })),
     {
-      priorMigrationSql: [...baseMigrationFiles].sort()
-        .filter((file) => existsSync(`${root}${file}`))
-        .map((file) => readFileSync(`${root}${file}`, 'utf8')),
-      executorSource: readFileSync(`${root}packages/db/src/client.ts`, 'utf8'),
+      priorMigrationSql,
+      executorSource: readAt(headSha, 'packages/db/src/client.ts'),
     },
   );
   for (const notice of compatibility.notices) {

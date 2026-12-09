@@ -21,16 +21,19 @@ describe("Hermes managed instruction delivery (real capture process)", () => {
   let command: string;
   let instructionsFilePath: string;
   let capturePath: string;
+  let nodeOptions: string | undefined;
 
   beforeEach(async () => {
     dir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-instructions-"));
-    command = path.join(dir, "hermes.cjs");
+    const isWindows = process.platform === "win32";
+    const scriptPath = path.join(dir, "hermes.cjs");
+    command = isWindows ? process.execPath : scriptPath;
+    if (isWindows) nodeOptions = `--require=${scriptPath.replace(/\\/g, "/")}`;
     instructionsFilePath = path.join(dir, "instructions.md");
     capturePath = path.join(dir, "invocations.jsonl");
     await fs.writeFile(instructionsFilePath, INSTRUCTIONS);
-    await fs.writeFile(command, `#!${process.execPath}
-const fs = require("node:fs");
-const args = process.argv.slice(2);
+    await fs.writeFile(scriptPath, `${isWindows ? "" : `#!${process.execPath}\n`}const fs = require("node:fs");
+const args = ${isWindows ? "process.argv.slice(1)" : "process.argv.slice(2)"};
 fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({
   args,
   systemPrompt: process.env.HERMES_EPHEMERAL_SYSTEM_PROMPT ?? null,
@@ -46,12 +49,17 @@ if (process.env.FIXTURE_PROVIDER_ERROR) {
   process.exit(1);
 }
 console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
+${isWindows ? "process.exit(0);" : ""}
 `, { mode: 0o700 });
   });
 
   afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
+
+  function fixtureEnv(env: Record<string, string>): Record<string, string> {
+    return nodeOptions ? { ...env, NODE_OPTIONS: nodeOptions } : env;
+  }
 
   function context(overrides: Partial<AdapterExecutionContext> = {}): AdapterExecutionContext {
     return {
@@ -63,7 +71,7 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
       runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: "task-synthetic" },
       config: {
         hermesCommand: command, provider: "openrouter", model: "fixture-model", cwd: dir,
-        instructionsFilePath, env: { CAPTURE_PATH: capturePath }, timeoutSec: 10, graceSec: 1,
+        instructionsFilePath, env: fixtureEnv({ CAPTURE_PATH: capturePath }), timeoutSec: 10, graceSec: 1,
       },
       context: {
         issueId: "task-synthetic",
@@ -148,7 +156,7 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     const ctx = context();
     await execute({ ...ctx, config: {
       ...ctx.config, quiet: true, promptTemplate: "Current custom direction for {{runId}}.",
-      env: { CAPTURE_PATH: capturePath, HERMES_EPHEMERAL_SYSTEM_PROMPT: "User configured system guidance." },
+      env: fixtureEnv({ CAPTURE_PATH: capturePath, HERMES_EPHEMERAL_SYSTEM_PROMPT: "User configured system guidance." }),
     }, runtime: { ...ctx.runtime, sessionParams: { sessionId: SESSION_ID } } });
     const [invocation] = await invocations();
     expect(invocation.args).toContain("-Q");
@@ -179,7 +187,7 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
 
   it("does not retry provider failures as a missing session", async () => {
     const ctx = context();
-    const result = await execute({ ...ctx, config: { ...ctx.config, env: { CAPTURE_PATH: capturePath, FIXTURE_PROVIDER_ERROR: "Error: provider unavailable" } }, runtime: { ...ctx.runtime, sessionParams: { sessionId: SESSION_ID } } });
+    const result = await execute({ ...ctx, config: { ...ctx.config, env: fixtureEnv({ CAPTURE_PATH: capturePath, FIXTURE_PROVIDER_ERROR: "Error: provider unavailable" }) }, runtime: { ...ctx.runtime, sessionParams: { sessionId: SESSION_ID } } });
     expect(await invocations()).toHaveLength(1);
     expect(result.exitCode).toBe(1);
     expect(result.errorMessage).toBe("Error: provider unavailable");
@@ -187,11 +195,11 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
 
   it("preserves failed work even when its output contains a missing-session diagnostic", async () => {
     const ctx = context();
-    const result = await execute({ ...ctx, config: { ...ctx.config, env: {
+    const result = await execute({ ...ctx, config: { ...ctx.config, env: fixtureEnv({
       CAPTURE_PATH: capturePath,
       FIXTURE_STDOUT: `Already updated the task.\nSession ${SESSION_ID} not found.`,
       FIXTURE_PROVIDER_ERROR: "Error: provider unavailable after tool execution",
-    } }, runtime: { ...ctx.runtime, sessionParams: { sessionId: SESSION_ID } } });
+    }) }, runtime: { ...ctx.runtime, sessionParams: { sessionId: SESSION_ID } } });
     expect(await invocations()).toHaveLength(1);
     expect(result.exitCode).toBe(1);
     expect(result.summary).toContain("Already updated the task.");
