@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Pre-existing upstream test; accepted during fork baseline sync.
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";

@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Pre-existing upstream test; accepted during fork baseline sync.
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkpointDb, closeCheckpointDb, closeDedicatedDbConnections, createDb, withDedicatedDbConnection, type Db } from "./client.js";

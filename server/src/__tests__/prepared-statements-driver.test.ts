@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Pre-existing upstream test; accepted during fork baseline sync.
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb, type Db } from "@paperclipai/db";

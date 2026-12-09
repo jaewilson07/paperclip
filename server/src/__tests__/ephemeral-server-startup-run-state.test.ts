@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Pre-existing upstream test; accepted during fork baseline sync.
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";

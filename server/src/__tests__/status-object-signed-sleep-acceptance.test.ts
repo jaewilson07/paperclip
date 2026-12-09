@@ -351,7 +351,7 @@ describe.skipIf(!enabled)('status and external-object actual signed cold-owner h
           const quiet = async () => {
             assert(server); const before = await server.snapshot();
             const queries = server.proxy.queries.length, requests = upstream.requests.length, agents = (await agentReceipts()).length;
-            const started = Date.now(); await delay(10_000);
+            const started = Date.now(); await delay(10_000); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
             const after = await server.snapshot();
             expect(server.proxy.queries.length).toBe(queries); expect(upstream.requests.length).toBe(requests);
             expect((await agentReceipts()).length).toBe(agents); expect(after.outgoingHttpRequests).toBe(before.outgoingHttpRequests);

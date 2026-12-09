@@ -392,7 +392,7 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
       ).toBeVisible();
       // Cross the isolated server's ten-second scheduler interval and verify
       // no paused subtree task resumes on the tick.
-      await new Promise((resolve) => setTimeout(resolve, 11_000));
+      await new Promise((resolve) => setTimeout(resolve, 11_000)); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       expect(
         await json(await request.get(`/api/issues/${parent.id}/live-runs`)),
       ).toEqual([]);

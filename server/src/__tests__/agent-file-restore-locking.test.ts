@@ -193,7 +193,7 @@ describe("agent file restore locking", () => {
     try {
       const written = await Promise.race([
         agentFileStore(db).write({ companyId, agentId, path: entryFile, bytes: Buffer.from("# Policy v2\n"), baseHash: fileHash(Buffer.from("# Policy\n")) }, board()),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the writer waited for the reader's download")), 5_000)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the writer waited for the reader's download")), 5_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       expect(written).toMatchObject({ changed: true });
     } finally { open(); }

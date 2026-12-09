@@ -177,7 +177,7 @@ const aliasFields = ["name", "email-local", "email", "principal"] as const;
       const next = freshDb(); // a new client has no process-local write debounce
       const outcome = await Promise.race([
         resolve(next, value).then(result => ({ result })),
-        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 3_000)),
+        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 3_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       expect(outcome).not.toBe("timed_out");
       const result = (outcome as { result: Awaited<ReturnType<typeof resolve>> }).result;
@@ -258,7 +258,7 @@ const aliasFields = ["name", "email-local", "email", "principal"] as const;
     try {
       const outcome = await Promise.race([
         resolve(freshDb(), value).then(result => ({ result })),
-        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 3_000)),
+        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 3_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       expect(outcome).not.toBe("timed_out");
       // The grants exist when the request proceeds, not some time after it.
@@ -295,7 +295,7 @@ const aliasFields = ["name", "email-local", "email", "principal"] as const;
     try {
       const outcome = await Promise.race([
         resolve(freshDb(), value).then(result => ({ result }), error => ({ error })),
-        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 6_000)),
+        new Promise<"timed_out">(done => setTimeout(() => done("timed_out"), 6_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       expect(outcome).not.toBe("timed_out");
       expect(outcome).not.toHaveProperty("error");

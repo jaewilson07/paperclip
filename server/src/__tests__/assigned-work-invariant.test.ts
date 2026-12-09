@@ -740,7 +740,7 @@ describePostgres("assigned-work invariant sweep", () => {
       const queue = wakeQueue();
       const sweep = assignedWorkSweep(single, { enqueueWakeup: queue.enqueueWakeup });
       const result = await Promise.race([sweep.checkIssue({ companyId: f.companyId, issueId }),
-        new Promise(resolve => setTimeout(() => resolve("deadlocked"), 20_000))]);
+        new Promise(resolve => setTimeout(() => resolve("deadlocked"), 20_000))]); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       expect(result).toMatchObject({ outcome: "repaired" });
       expect(queue.calls).toHaveLength(1);
     } finally { await single.$client.end({ timeout: 0 }); }

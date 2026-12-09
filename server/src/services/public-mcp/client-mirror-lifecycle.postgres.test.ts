@@ -138,7 +138,7 @@ describe.skipIf(!configured)("MCP mirror actual transaction lifecycle",()=>{
     const f=await device();const actor:Request["actor"]={type:"board",source:"session",userId,companyIds:[companyId]};
     await f.oauth.consentDevice(f.authorization.user_code,actor,{decision:"approve",companyId,allowWrites:false});
     const approved=(await db.select().from(devices))[0];expect(approved.grantId).toBeTruthy();
-    await new Promise(resolve=>setTimeout(resolve,5001));
+    await new Promise(resolve=>setTimeout(resolve,5001)); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
     const tokens=await f.oauth.token({grant_type:DEVICE_GRANT,client_id:f.client.client_id,resource:f.oauth.config.resource,device_code:f.authorization.device_code});expect(tokens.access_token).toMatch(/^pcmcp_at_/);
     remoteAvailable=true;await start();
     await startMcpRevocationIndexSync(db,coordinator!,{key:Buffer.alloc(32,9).toString("base64url"),client:{publish:async value=>value.operation==="complete"?{complete:true,receipt:{version:1,authorityId:value.authorityId,keyId:value.keyId,revision:value.revision,generation:createHash("sha256").update(`${value.authorityId}:${value.revision}`).digest("hex")}}:{complete:false,baseRevision:-1}}}).ready;

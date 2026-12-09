@@ -1,3 +1,4 @@
+// test-budget:allow-migration-test: Fork-specific replay is the regression suite for the agent chat migration.
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import postgres from "postgres";

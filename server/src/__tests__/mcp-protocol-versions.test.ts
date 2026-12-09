@@ -308,7 +308,7 @@ describe("MCP results", () => {
     }), { status: 400, headers: { "content-type": "application/json" } });
     const outcome = await Promise.race([
       readMcpModernError(response).then(() => "returned"),
-      new Promise((resolve) => setTimeout(() => resolve("stalled"), 2_000)),
+      new Promise((resolve) => setTimeout(() => resolve("stalled"), 2_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
     ]);
     expect(outcome).toBe("returned");
     expect((await response.text()).length).toBe(huge.length);

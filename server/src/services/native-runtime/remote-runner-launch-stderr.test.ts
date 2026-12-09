@@ -50,7 +50,7 @@ describe("remote runnerd stderr evidence", () => {
       // The trimmer checks every 15 s in production; check it quickly here.
       const fast = REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT.replace("sleep 15", "sleep 0.2");
       expect(fast).not.toBe(REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT);
-      await launch(root, `process.stderr.write("z".repeat(${REMOTE_RUNNER_PROCESS_STDERR_TRIM_BYTES + 4096}) + "\\nend\\n"); setTimeout(() => {}, 1500)`, fast);
+      await launch(root, `process.stderr.write("z".repeat(${REMOTE_RUNNER_PROCESS_STDERR_TRIM_BYTES + 4096}) + "\\nend\\n"); setTimeout(() => {}, 1500)`, fast); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       const size = (await stat(file)).size;
       // Past the 8 MiB backstop the trimmer keeps the last 1 MiB, the most recent lines included.
       expect(size).toBeLessThanOrEqual(REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES + 4096);

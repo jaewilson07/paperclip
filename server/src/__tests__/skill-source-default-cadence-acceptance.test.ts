@@ -139,7 +139,7 @@ describe.skipIf(!enabled)('default skill cadence actual signed host handoff', ()
           const before = await persisted();
           expect(before.current_version_id).toBe(priorVersion);
           const snapBefore = await server.snapshot(), queryCount = server.proxy.queries.length, providerCount = requests.length;
-          await delay(10_000);
+          await delay(10_000); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
           const snapAfter = await server.snapshot();
           expect(server.proxy.queries.length).toBe(queryCount);
           expect(requests.length).toBe(providerCount);

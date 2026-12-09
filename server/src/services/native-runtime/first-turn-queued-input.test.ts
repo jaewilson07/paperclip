@@ -184,7 +184,7 @@ describe.skipIf(!support.supported)("first-turn queued input", () => {
     try {
       const sealed = await Promise.race([
         claimFirstTurnQueuedInput(single, binding(f, f.runId)),
-        new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), 5_000)),
+        new Promise<"stuck">((resolve) => setTimeout(() => resolve("stuck"), 5_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       expect(sealed).toContain("secret-free follow-up");
     } finally {

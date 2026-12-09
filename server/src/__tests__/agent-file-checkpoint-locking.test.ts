@@ -145,7 +145,7 @@ describe("agent file checkpoint locking", () => {
     try {
       const { result, statements } = await recordStatements(() => Promise.race([
         copies.checkpointWarm({ companyId, runId: copy.runId }),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("checkpoint waited for the agent row lock")), 5_000)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("checkpoint waited for the agent row lock")), 5_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]));
       expect(result?.state).toBe("warm_saved");
       expect(result?.receipt?.checkpointState).toBe("unchanged");
@@ -272,7 +272,7 @@ describe("agent file checkpoint locking", () => {
     objects.gate = null;
     const edited = await Promise.race([
       agentFileStore(db).write({ companyId, agentId, path: entryFile, bytes: Buffer.from("# Edited policy\n"), baseHash: fileHash(Buffer.from("# Policy\n")) }, board()),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("editor waited for the checkpoint upload")), 10_000)),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("editor waited for the checkpoint upload")), 10_000)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
     ]);
     expect(edited.changed).toBe(true);
     open();

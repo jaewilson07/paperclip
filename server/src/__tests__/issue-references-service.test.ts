@@ -265,7 +265,7 @@ describeEmbeddedPostgres("issueReferenceService", () => {
       const otherSync = refs.syncIssue(mentioningIssueId);
       const outcome = await Promise.race([
         otherSync.then(() => "completed" as const),
-        new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 1_500)),
+        new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 1_500)), // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       ]);
       releaseHolder();
       await otherSync;

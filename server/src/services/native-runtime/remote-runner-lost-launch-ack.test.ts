@@ -112,7 +112,7 @@ describe.skipIf(!existsSync("/proc/self/cmdline"))("remote Runner launch whose a
       }
       // The successor's supervision settles once it observes its Runner gone.
       if (successorHandle) await Promise.race([successorHandle.completion.catch(() => undefined),
-        new Promise(resolve => setTimeout(resolve, 15_000))]);
+        new Promise(resolve => setTimeout(resolve, 15_000))]); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);

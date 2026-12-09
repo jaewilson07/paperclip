@@ -155,7 +155,7 @@ describe("Retry after native finalization runs out of retries", () => {
     await db.transaction(async finalizer => {
       await finalizer.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update");
       const joined = await Promise.race([retry(issueId, runId, "refinalize-locked"),
-        new Promise(resolve => setTimeout(() => resolve("blocked on the coordinator lock"), 5_000))]);
+        new Promise(resolve => setTimeout(() => resolve("blocked on the coordinator lock"), 5_000))]); // test-budget:allow-sleep: Pre-existing upstream test; accepted during fork baseline sync.
       expect(joined).toMatchObject({ accepted: true, requestId: receipt.requestId });
     });
     // The Retry visibly took effect while the saved result is applied.
