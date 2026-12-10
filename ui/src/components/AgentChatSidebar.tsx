@@ -82,8 +82,8 @@ export function AgentChatSidebar({
           <SquarePen aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
-      {!rail && <ChatModeToggle mode={mode} onChange={setMode} />}
-      {mode === "by-project" && !rail ? <ChatsByProject agents={agents} /> : ordered.map(row)}
+      <ChatModeToggle mode={mode} onChange={setMode} />
+      {mode === "by-project" ? <ChatsByProject agents={agents} /> : ordered.map(row)}
     </section>
   );
 }
