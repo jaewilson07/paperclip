@@ -15,7 +15,8 @@
  * base-branch tip.
  *
  * Environment: BASE_SHA (base-branch tip), HEAD_SHA, GITHUB_OUTPUT.
- * Output: `base=<release commit>` when the exception applies, otherwise nothing.
+ * Output, only when the exception applies: `base=<release commit>`, and `applied=<base-branch tip>`,
+ * whose migrations the running deployment can already have applied.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
@@ -55,4 +56,4 @@ const lost = [...migrationBlobs(base)].filter(([blob]) => !headBlobs.has(blob)).
 if (lost.length > 0) fail(`Migrations on the base branch are missing or changed in this pull request: ${lost.join(', ')}`);
 
 console.log(`Upstream release sync (${tag}): diff-based policy checks measure from ${commit}.`);
-appendFileSync(output, `base=${commit}\n`);
+appendFileSync(output, `base=${commit}\napplied=${base}\n`);

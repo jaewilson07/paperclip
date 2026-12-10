@@ -47,14 +47,14 @@ function fixture(t, { declare = true } = {}) {
     git('merge', '-q', '--no-ff', '-s', 'ours', '-m', 'record fork history', base);
     return git('rev-parse', 'HEAD');
   };
-  return { git, commit, run, sync, release };
+  return { git, commit, run, sync, release, base };
 }
 
 test('a sync pull request is measured from the declared release', (t) => {
-  const { run, sync, release } = fixture(t);
+  const { run, sync, release, base } = fixture(t);
   const result = run(sync({ [`${migrations}/0003_fork.sql`]: 'fork;\n' }));
   assert.equal(result.status, 0, result.stdout);
-  assert.equal(result.output, `base=${release}\n`);
+  assert.equal(result.output, `base=${release}\napplied=${base}\n`);
 });
 
 test('a sync that loses or edits a base-branch migration fails', (t) => {
