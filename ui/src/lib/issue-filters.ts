@@ -430,7 +430,7 @@ export function applyIssueFilters(
     result = result.filter((issue) => issue.originKind === "routine_execution");
   }
   if (enableAgentCreatedVisibilityFilter && !state.showAgentCreatedTasks && !state.routineTasksOnly) {
-    result = result.filter((issue) => isBoardVisibleByDefault(issue) || (state.showChats && Boolean(issue.conversationAgentId)));
+    result = result.filter((issue) => isBoardVisibleByDefault(issue) || (state.showChats && issue.scope === "chat"));
   }
   if (state.statuses.length > 0) result = result.filter((issue) => state.statuses.includes(issue.displayStatus ?? issue.status));
   if (state.excludeStatuses.length > 0) {

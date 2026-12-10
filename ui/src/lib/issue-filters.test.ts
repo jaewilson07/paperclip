@@ -446,7 +446,8 @@ describe("Updated filter", () => {
 it("keeps requested chats when agent-created tasks are hidden", () => {
   const rows = [
     makeIssue({ id: "task", scope: "board" }),
-    makeIssue({ id: "chat", scope: "chat", conversationAgentId: "agent-1" }),
+    // Compact list rows carry the scope and no conversation fields.
+    makeIssue({ id: "chat", scope: "chat" }),
   ];
   const visible = (showChats: boolean) =>
     applyIssueFilters(rows, { ...defaultIssueFilterState, showChats }, null, true).map((row) => row.id);
