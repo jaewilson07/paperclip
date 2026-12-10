@@ -20034,7 +20034,6 @@ export function issueRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
-    if (!(await instanceSettings.getExperimental()).enableAgentChat) throw notFound("Agent Chat is disabled");
     const projectQuery = req.query.projectId as string | undefined;
     const conversations = await svc.listConversations(companyId, req.actor.userId,
       projectQuery === undefined ? {} : { projectId: projectQuery === "none" ? null : projectQuery });
@@ -20077,7 +20076,6 @@ export function issueRoutes(
 
   router.post("/issues/:id/chat-agent", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("Board user access required");
-    if (!(await instanceSettings.getExperimental()).enableAgentChat) throw notFound("Agent Chat is disabled");
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
     if (!issue) return;
     if (!issue.conversationAgentId) throw unprocessable("Issue is not a chat");
