@@ -95,6 +95,20 @@ export async function checkMigrationCompatibility(migrations, { priorMigrationSq
   return { passed, errors, notices };
 }
 
+/**
+ * Fork only. In an upstream release sync, a migration whose exact bytes are already on the base
+ * branch has run on the live database, even under a new number. No earlier release is running
+ * without it, so the compatibility check has nothing to judge. Editing the file instead would
+ * change its hash and make the migrator apply it again.
+ */
+export function withoutApplied(files, headSha, appliedRef, cwd) {
+  if (!appliedRef) return files;
+  const git = (args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const applied = new Set(git(['ls-tree', '-r', '-z', appliedRef, '--', MIGRATIONS_DIRECTORY])
+    .split('\0').filter(Boolean).map((entry) => entry.split('\t')[0].split(' ')[2]));
+  return files.filter((file) => !applied.has(git(['rev-parse', `${headSha}:${file}`]).trim()));
+}
+
 function gitPaths(args) {
   return execFileSync('git', args, { encoding: 'utf8' })
     .split('\0')
@@ -139,7 +153,7 @@ async function main() {
   // the target branch's migrations and the migrator source.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const compatibility = await checkMigrationCompatibility(
-    [...prMigrationFiles].sort().map((file) => ({
+    withoutApplied(prMigrationFiles, headSha, process.env.APPLIED_MIGRATIONS_REF).sort().map((file) => ({
       fileName: file,
       sql: execFileSync('git', ['show', `${headSha}:${file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }),
     })),

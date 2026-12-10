@@ -160,6 +160,24 @@ jobs:
             echo 'CI_NODE_TEST=--test' >> "$GITHUB_ENV"
           fi
 
+      # Fork only. A pull request that brings in the upstream release declared on
+      # the base branch is measured from that release, so the diff checks below
+      # judge only what the fork adds to it. No output for any other pull request.
+      - name: Resolve upstream release sync
+        id: release_sync
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          trusted_base="$BASE_SHA"
+          if [ "$(git rev-parse --verify --quiet "$GITHUB_SHA^2")" = "$HEAD_SHA" ]; then
+            trusted_base="$(git rev-parse "$GITHUB_SHA^1")"
+          fi
+          script="$RUNNER_TEMP/upstream-release-base.mjs"
+          if git show "$trusted_base:.github/scripts/upstream-release-base.mjs" > "$script" 2>/dev/null; then
+            BASE_SHA="$trusted_base" node "$script"
+          fi
+
       # Only trusted environments write lock content: the lockfile refresh
       # workflow, and Dependabot when the lockfile bytes come from a verified
       # Dependabot commit. Run the policy from the current base-branch tip so a
@@ -174,6 +192,7 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.head_ref }}
+          RELEASE_BASE: ${{ steps.release_sync.outputs.base }}
         run: |
           # GitHub does not move pull_request.base.sha forward on every push, so
           # it can name an old base-branch commit. The checkout is GitHub's merge
@@ -185,7 +204,7 @@ jobs:
           fi
           policy="$RUNNER_TEMP/lockfile-trust.mjs"
           if git show "$trusted_base:.github/scripts/lockfile-trust.mjs" > "$policy" 2>/dev/null; then
-            BASE_SHA="$trusted_base" node "$policy" pr
+            BASE_SHA="${RELEASE_BASE:-$trusted_base}" node "$policy" pr
             # Fail closed if the policy did not run.
             if ! grep -q '^writer=' "$GITHUB_OUTPUT"; then
               echo "::error title=Lockfile policy::lockfile-trust.mjs did not report a lockfile writer."
@@ -234,9 +253,11 @@ jobs:
           run_install: false
 
       - name: Validate migration ordering against target branch
+        env:
+          APPLIED_MIGRATIONS_REF: ${{ steps.release_sync.outputs.applied }}
         run: >-
           node .github/scripts/check-pr-migration-order.mjs
-          "${{ github.event.pull_request.base.sha }}"
+          "${{ steps.release_sync.outputs.base || github.event.pull_request.base.sha }}"
           "${{ github.event.pull_request.head.sha }}"
 
       - name: Validate Dockerfile deps stage
@@ -280,7 +301,7 @@ jobs:
       - name: Check CI test budget policy
         run: |
           if [[ -f ./scripts/check-test-budget.mjs ]]; then
-            base_sha="${{ github.event.pull_request.base.sha }}"
+            base_sha="${{ steps.release_sync.outputs.base || github.event.pull_request.base.sha }}"
             if [[ -n "$base_sha" ]]; then
               node ./scripts/check-test-budget.mjs --base "$base_sha"
             else
@@ -318,8 +339,8 @@ jobs:
 
       - name: Verify release package bootstrap for changed manifests
         run: |
-          mapfile -t changed_paths < <(git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
-          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${{ github.event.pull_request.base.sha }}" \
+          mapfile -t changed_paths < <(git diff --name-only "${{ steps.release_sync.outputs.base || github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}")
+          PAPERCLIP_RELEASE_BOOTSTRAP_BASE_SHA="${{ steps.release_sync.outputs.base || github.event.pull_request.base.sha }}" \
             node ./scripts/check-release-package-bootstrap.mjs "${changed_paths[@]}"
 
       # Each lane resolves a stale lockfile inline; this early check still
