@@ -226,7 +226,7 @@ function ProjectIssuesList({ projectId, companyId }: { projectId: string; compan
   });
 
   const issuesQuery = useQuery({
-    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), showAgentCreatedTasks],
+    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), showAgentCreatedTasks, showChats],
     queryFn: () => issuesApi.listAll(companyId, { projectId, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks, includeChats: showChats }),
     enabled: !!companyId,
   });

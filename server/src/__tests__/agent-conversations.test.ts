@@ -207,6 +207,11 @@ import {
       expect(ids(await svc.list(companyId, { projectId: project.id }))).not.toContain(first.id);
       expect(ids(await svc.list(companyId, { projectId: project.id, chat: "include" }))).toContain(first.id);
       expect(ids(await svc.list(companyId, { projectId: project.id, chat: "only" }))).toEqual(expect.arrayContaining([first.id, second.id]));
+      // The list pages hide agent-created tasks by default. Requested chats must still show.
+      const hidden = { projectId: project.id, includeAgentCreatedTasks: false };
+      expect(ids(await svc.list(companyId, { ...hidden, chat: "include" }))).toEqual(expect.arrayContaining([first.id, second.id]));
+      expect(ids(await svc.list(companyId, { ...hidden, chat: "only" }))).toEqual(expect.arrayContaining([first.id, second.id]));
+      expect(ids(await svc.list(companyId, hidden))).not.toContain(first.id);
 
       const switched = await request(app).post(`/api/issues/${first.id}/chat-agent`).send({ agentId: other.id });
       expect(switched.status).toBe(200);

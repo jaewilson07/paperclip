@@ -442,3 +442,15 @@ describe("Updated filter", () => {
     expect(nextIssueUpdatedFilterExpiryMs([makeIssue({ id: "old", updatedAt: hoursAgo(30) })], "24h", now.getTime())).toBeNull();
   });
 });
+
+it("keeps requested chats when agent-created tasks are hidden", () => {
+  const rows = [
+    makeIssue({ id: "task", scope: "board" }),
+    makeIssue({ id: "chat", scope: "chat", conversationAgentId: "agent-1" }),
+  ];
+  const visible = (showChats: boolean) =>
+    applyIssueFilters(rows, { ...defaultIssueFilterState, showChats }, null, true).map((row) => row.id);
+
+  expect(visible(true)).toEqual(["task", "chat"]);
+  expect(visible(false)).toEqual(["task"]);
+});

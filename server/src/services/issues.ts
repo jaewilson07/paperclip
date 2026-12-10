@@ -6746,7 +6746,10 @@ function assertValidAssigneeAgentFilter(
 function creationVisibilityCondition(companyId: string, filters?: IssueFilters) {
   if (filters?.includeAgentCreatedTasks !== false) return undefined;
   if (parseScopeFilter(filters?.scope).length > 0) return undefined;
-  const boardScopeCondition = eq(issues.scope, "board");
+  // Requested chats have scope "chat"; the agent-created filter must not drop them.
+  const boardScopeCondition = filters.chat
+    ? or(eq(issues.scope, "board"), isNotNull(issues.conversationAgentId))!
+    : eq(issues.scope, "board");
   return filters.creationVisibilityUserId
     ? or(boardScopeCondition, touchedByUserCondition(companyId, filters.creationVisibilityUserId))!
     : boardScopeCondition;
