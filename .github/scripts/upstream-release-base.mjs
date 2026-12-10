@@ -9,7 +9,8 @@
  *
  * The release is declared in .github/upstream-release.json ON THE BASE BRANCH, so a pull request
  * cannot declare its own. The exception applies only while the pull request holds the declared
- * commit and the base branch does not. After the merge it switches itself off.
+ * commit and the base branch does not. A merge commit switches it off; a squash merge does not,
+ * so merge a release sync with a merge commit.
  *
  * Keep this file free of imports outside node:*. The PR policy job runs the copy from the current
  * base-branch tip.
@@ -28,13 +29,13 @@ const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer
 const succeeds = (...args) => spawnSync('git', args, { stdio: 'ignore' }).status === 0;
 const isAncestor = (ancestor, descendant) => succeeds('merge-base', '--is-ancestor', ancestor, descendant);
 
-/** Map of blob id to path for the migration SQL files at `ref`. */
+/** [blob id, path] for the migration SQL files at `ref`. */
 function migrationBlobs(ref) {
   const entries = git('ls-tree', '-r', '-z', ref, '--', MIGRATIONS).split('\0').filter(Boolean);
-  return new Map(entries.filter((entry) => entry.endsWith('.sql')).map((entry) => {
+  return entries.filter((entry) => entry.endsWith('.sql')).map((entry) => {
     const [meta, file] = entry.split('\t');
     return [meta.split(' ')[2], file];
-  }));
+  });
 }
 
 function fail(message) {
@@ -51,9 +52,16 @@ if (!isAncestor(commit, head) || isAncestor(commit, base)) process.exit(0);
 
 // Migration order is then measured from the release, so check here that no migration the base
 // branch can already have applied is lost or edited. A renumbered file with the same bytes passes.
-const headBlobs = migrationBlobs(head);
-const lost = [...migrationBlobs(base)].filter(([blob]) => !headBlobs.has(blob)).map(([, file]) => file);
+const headMigrations = migrationBlobs(head);
+const headBlobs = new Set(headMigrations.map(([blob]) => blob));
+const lost = migrationBlobs(base).filter(([blob]) => !headBlobs.has(blob)).map(([, file]) => file);
 if (lost.length > 0) fail(`Migrations on the base branch are missing or changed in this pull request: ${lost.join(', ')}`);
+
+// The diff from the release shows only added files, so also require the release's own migrations
+// unchanged under their own names.
+const headFiles = new Map(headMigrations.map(([blob, file]) => [file, blob]));
+const altered = migrationBlobs(commit).filter(([blob, file]) => headFiles.get(file) !== blob).map(([, file]) => file);
+if (altered.length > 0) fail(`Release migrations are missing or changed in this pull request: ${altered.join(', ')}`);
 
 console.log(`Upstream release sync (${tag}): diff-based policy checks measure from ${commit}.`);
 appendFileSync(output, `base=${commit}\napplied=${base}\n`);

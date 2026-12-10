@@ -65,6 +65,25 @@ test('a sync that loses or edits a base-branch migration fails', (t) => {
   assert.equal(result.output, '');
 });
 
+test('a sync that changes or renames a release migration fails', (t) => {
+  for (const forkFiles of [
+    { [`${migrations}/0002_up.sql`]: 'up, edited;\n', [`${migrations}/0003_fork.sql`]: 'fork;\n' },
+    { [`${migrations}/0002_up.sql`]: 'fork;\n' },
+  ]) {
+    const { run, sync } = fixture(t);
+    const result = run(sync(forkFiles));
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stdout, /Release migrations.*0002_up\.sql/);
+    assert.equal(result.output, '');
+  }
+});
+
+test("the repository's own declaration is well formed", () => {
+  const declaration = JSON.parse(readFileSync(new URL('../../upstream-release.json', import.meta.url), 'utf8'));
+  assert.match(declaration.commit, /^[0-9a-f]{40}$/);
+  assert.match(declaration.tag, /^v\d{4}\.\d+\.\d+$/);
+});
+
 test('an ordinary pull request keeps the base branch', (t) => {
   const { git, commit, run } = fixture(t);
   git('checkout', '-q', '-b', 'feature');
