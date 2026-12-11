@@ -4,6 +4,12 @@ import { api } from "./client";
 export type ChatIssue = Issue & { chatDescription?: string | null };
 
 export const agentChatsApi = {
+  startOnboarding: (companyId: string, agentRef: string) => api.post<Issue>(
+    `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}/onboarding`, {},
+  ),
+  greet: (companyId: string, agentRef: string) => api.post<{ started: boolean; runId: string | null }>(
+    `/companies/${companyId}/chats/${encodeURIComponent(agentRef)}/onboarding/greeting`, {},
+  ),
   /** `projectId`: a project's chats; "none": chats with no project; omitted: all of the user's chats. */
   list: (companyId: string, opts: { projectId?: string | "none" } = {}) =>
     api.get<ChatIssue[]>(`/companies/${companyId}/chats${opts.projectId ? `?projectId=${encodeURIComponent(opts.projectId)}` : ""}`),

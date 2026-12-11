@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const MIGRATIONS_DIRECTORY = 'packages/db/src/migrations/';
@@ -65,6 +66,49 @@ export function checkMigrationOrder(baseMigrationFiles, prMigrationFiles) {
   };
 }
 
+/**
+ * Judges whether the migrations a PR adds can be applied while the previous
+ * release is still running. `unknown` or `requires_staging` without an
+ * in-file override fails.
+ */
+export async function checkMigrationCompatibility(migrations, { priorMigrationSql, executorSource } = {}) {
+  // Type-stripped by Node: the policy job runs before dependencies are installed.
+  const { checkNewMigrationCompatibility, parseNonTransactionalMigrations } = await import(
+    new URL('../../packages/db/src/migration-compatibility.ts', import.meta.url).href
+  );
+  // `executorSource` is the text of packages/db/src/client.ts. It names the
+  // migrations that run outside a transaction, which CONCURRENTLY needs.
+  const nonTransactionalMigrations = executorSource === undefined
+    ? undefined
+    : parseNonTransactionalMigrations(executorSource);
+  if (nonTransactionalMigrations === null) {
+    return {
+      passed: false,
+      errors: ['MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS was not found in packages/db/src/client.ts, so CONCURRENTLY migrations cannot be checked.'],
+      notices: [],
+    };
+  }
+  const { passed, errors, notices } = checkNewMigrationCompatibility(migrations, {
+    priorMigrationSql,
+    nonTransactionalMigrations,
+  });
+  return { passed, errors, notices };
+}
+
+/**
+ * Fork only. In an upstream release sync, a migration whose exact bytes are already on the base
+ * branch has run on the live database, even under a new number. No earlier release is running
+ * without it, so the compatibility check has nothing to judge. Editing the file instead would
+ * change its hash and make the migrator apply it again.
+ */
+export function withoutApplied(files, headSha, appliedRef, cwd) {
+  if (!appliedRef) return files;
+  const git = (args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const applied = new Set(git(['ls-tree', '-r', '-z', appliedRef, '--', MIGRATIONS_DIRECTORY])
+    .split('\0').filter(Boolean).map((entry) => entry.split('\t')[0].split(' ')[2]));
+  return files.filter((file) => !applied.has(git(['rev-parse', `${headSha}:${file}`]).trim()));
+}
+
 function gitPaths(args) {
   return execFileSync('git', args, { encoding: 'utf8' })
     .split('\0')
@@ -78,7 +122,7 @@ function escapeWorkflowCommand(message) {
     .replaceAll('\n', '%0A');
 }
 
-function main() {
+async function main() {
   const [baseSha, headSha] = process.argv.slice(2);
   const shaPattern = /^[0-9a-f]{40}$/i;
   if (!shaPattern.test(baseSha ?? '') || !shaPattern.test(headSha ?? '')) {
@@ -95,18 +139,45 @@ function main() {
   ]).filter((file) => file.endsWith('.sql'));
   const result = checkMigrationOrder(baseMigrationFiles, prMigrationFiles);
 
-  if (result.passed) {
-    console.log(result.message);
-    return;
+  if (!result.passed) {
+    console.error(
+      `::error title=Migration numbers must follow the target branch::${escapeWorkflowCommand(result.message)}`,
+    );
+    console.error(result.message);
+    process.exit(1);
   }
+  console.log(result.message);
 
-  console.error(
-    `::error title=Migration numbers must follow the target branch::${escapeWorkflowCommand(result.message)}`,
+  if (prMigrationFiles.length === 0) return;
+  // The checkout is the merge of the PR into the target branch, so it holds
+  // the target branch's migrations and the migrator source.
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const compatibility = await checkMigrationCompatibility(
+    withoutApplied(prMigrationFiles, headSha, process.env.APPLIED_MIGRATIONS_REF).sort().map((file) => ({
+      fileName: file,
+      sql: execFileSync('git', ['show', `${headSha}:${file}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }),
+    })),
+    {
+      priorMigrationSql: [...baseMigrationFiles].sort()
+        .filter((file) => existsSync(`${root}${file}`))
+        .map((file) => readFileSync(`${root}${file}`, 'utf8')),
+      executorSource: readFileSync(`${root}packages/db/src/client.ts`, 'utf8'),
+    },
   );
-  console.error(result.message);
-  process.exit(1);
+  for (const notice of compatibility.notices) {
+    console.log(`::notice title=Migration compatibility::${escapeWorkflowCommand(notice)}`);
+    console.log(notice);
+  }
+  for (const error of compatibility.errors) {
+    console.error(
+      `::error title=Migration is not classified as safe under the running release::${escapeWorkflowCommand(error)}`,
+    );
+    console.error(error);
+  }
+  if (!compatibility.passed) process.exit(1);
+  console.log('Every new migration is classified for application under the running release.');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  main();
+  await main();
 }
