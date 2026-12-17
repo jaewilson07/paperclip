@@ -1160,4 +1160,23 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "claimed", "queued", "queued"]);
   });
 
+  describe("legacy stop proof across controller boots", () => {
+    async function legacyCancelled(updatedAt: Date) {
+      const { company, agent } = await fixture();
+      await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId: company.id, agentId: agent.id, runtimeMode: "legacy",
+        status: "cancelled", startedAt: updatedAt, finishedAt: updatedAt, updatedAt });
+      return agent;
+    }
+
+    it("treats an unacknowledged legacy cancelled run from an earlier controller boot as stopped", async () => {
+      const agent = await legacyCancelled(new Date(Date.now() - 24 * 3600_000));
+      expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
+    });
+
+    it("still blocks on an unacknowledged legacy cancelled run written during this controller boot", async () => {
+      const agent = await legacyCancelled(new Date(Date.now() + 1_000));
+      expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
+    });
+  });
+
 });
