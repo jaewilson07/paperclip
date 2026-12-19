@@ -118,8 +118,10 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
 
   it("surfaces a stuck lifecycle step's pendingReason on the agent record, and never the raw operation", async () => {
     const f = await fixture(), records = agentRecordQueries(db);
-    const stuck = { ...f.worker, lifecycleState: "pausing" as const,
-      lifecycleOperation: { id: randomUUID(), pendingReason: "legacy_stop_unproven", pendingPasses: 3 } };
+    // pendingReason/pendingPasses are written by the lifecycle store's defer() but are not on the typed operation.
+    const operation = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3,
+      pendingReason: "legacy_stop_unproven", pendingPasses: 3 };
+    const stuck = { ...f.worker, lifecycleState: "pausing" as const, lifecycleOperation: operation };
     const normalized = records.normalizeAgentRow(stuck, []);
     expect(normalized).toMatchObject({ lifecycleState: "pausing", lifecyclePendingReason: "legacy_stop_unproven" });
     expect(normalized).not.toHaveProperty("lifecycleOperation");
