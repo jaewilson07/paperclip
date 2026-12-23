@@ -116,6 +116,18 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
     expect(await agentRecordQueries(db).getById(randomUUID())).toBeNull();
   });
 
+  it("surfaces a stuck lifecycle step's pendingReason on the agent record, and never the raw operation", async () => {
+    const f = await fixture(), records = agentRecordQueries(db);
+    // pendingReason/pendingPasses are written by the lifecycle store's defer() but are not on the typed operation.
+    const operation = { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3,
+      pendingReason: "legacy_stop_unproven", pendingPasses: 3 };
+    const stuck = { ...f.worker, lifecycleState: "pausing" as const, lifecycleOperation: operation };
+    const normalized = records.normalizeAgentRow(stuck, []);
+    expect(normalized).toMatchObject({ lifecycleState: "pausing", lifecyclePendingReason: "legacy_stop_unproven" });
+    expect(normalized).not.toHaveProperty("lifecycleOperation");
+    expect(records.normalizeAgentRow(f.worker, [])).toMatchObject({ lifecyclePendingReason: null });
+  });
+
   it("rechecks manager status, name, selected configuration, missing managers, and cycles on later reads", async () => {
     const f = await fixture(), records = agentRecordQueries(db);
     expect((await records.getById(f.workerId))?.orgChainHealth.reason).toBe("terminated_ancestor");
