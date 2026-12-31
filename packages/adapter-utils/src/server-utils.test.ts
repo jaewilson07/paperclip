@@ -4382,3 +4382,117 @@ describe("wake continuation comment ownership", () => {
     expect(legacy).toContain(`"objective":"${objective}"`);
   });
 });
+
+// Single real child, no descendants and no POSIX signal assumptions, so these
+// run on every platform.
+describe("runChildProcess terminal result cleanup with a line classifier", () => {
+  type Step = [delayMs: number, text: string];
+
+  // Writes each step after its delay, then stays alive unless `exitCode` is set.
+  function runSteps(
+    steps: Step[],
+    options: { graceMs?: number; maxWaitMs?: number; exitCode?: number; timeoutSec?: number } = {},
+  ) {
+    const script = [
+      `const steps = ${JSON.stringify(steps)};`,
+      "(async () => {",
+      "  for (const [delay, text] of steps) {",
+      "    await new Promise((r) => setTimeout(r, delay));",
+      "    process.stdout.write(text);",
+      "  }",
+      options.exitCode === undefined ? "  setInterval(() => {}, 1000);" : `  process.exitCode = ${options.exitCode};`,
+      "})();",
+    ].join("\n");
+    return runChildProcess(randomUUID(), process.execPath, ["-e", script], {
+      cwd: process.cwd(),
+      env: {},
+      timeoutSec: options.timeoutSec ?? 0,
+      graceSec: 1,
+      onLog: async () => {},
+      terminalResultCleanup: {
+        graceMs: options.graceMs ?? 400,
+        maxWaitMs: options.maxWaitMs ?? 20_000,
+        classifyLine: (line, stream) => {
+          if (stream !== "stdout") return null;
+          if (line === "RESULT") return "terminal_result";
+          if (line === "EMPTY") return "empty_result";
+          if (line === "TURN") return "turn_start";
+          if (line === "WORK") return "activity";
+          return null;
+        },
+      },
+    });
+  }
+
+  it("cancels the pending kill on activity and re-arms on the next result", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WORK\n"], [900, "DONE-WORK\n"], [0, "RESULT\n"]]);
+
+    expect(result.stdout).toContain("DONE-WORK");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false, childRunning: true });
+  });
+
+  it("cancels the pending kill when a new turn starts", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"], [900, "WORK\n"], [0, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("sees an event that is split across chunks", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WO"], [50, "RK\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("is not held open by bookkeeping lines", async () => {
+    const noise: Step[] = Array.from({ length: 40 }, () => [100, "noise\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...noise, [0, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  it("re-arms when a turn without work ends after an earlier result", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"], [50, "EMPTY\n"], [2_000, "LAST\n"]], {
+      maxWaitMs: 20_000,
+    });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  it("does not arm on a turn without work before any result", async () => {
+    const result = await runSteps([[0, "EMPTY\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("still kills a process that hangs silently after its result", async () => {
+    const result = await runSteps([[0, "RESULT\n"]]);
+
+    expect(result.timedOut).toBe(false);
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false, childRunning: true });
+  });
+
+  it("stops a process that stays active at the hard cap", async () => {
+    const work: Step[] = Array.from({ length: 80 }, () => [100, "WORK\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...work, [0, "LAST\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait", interruptedTurn: true, childRunning: true });
+  });
+
+  it("measures the hard cap from the first result", async () => {
+    const turns: Step[] = Array.from({ length: 80 }, () => [100, "WORK\nRESULT\nWORK\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...turns, [0, "LAST\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait" });
+  });
+
+  it("reports a timeout as a timeout while a turn is active", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WORK\n"]], { timeoutSec: 2 });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.terminalResultCleanup).toBeNull();
+  });
+});

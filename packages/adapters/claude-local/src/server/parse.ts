@@ -5,11 +5,9 @@ import {
   asBoolean,
   parseObject,
   parseJson,
+  type TerminalResultCleanupLineKind,
 } from "@paperclipai/adapter-utils/server-utils";
 
-// The legacy login-prompt markers. The Claude CLI prints these words when it
-// asks the user to log in. The detector matches them against any probe output
-// line, which includes the raw stdout and stderr. This scope is pre-existing.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -66,6 +64,48 @@ export function claudeModelReceipts(modelUsage: unknown) {
   return receipts.every((part) => part !== null) ? receipts : undefined;
 }
 
+// A success result with no turns and no text. A resumed session can emit one for
+// a stale background task notification before it reads the new prompt.
+export function isClaudeEmptySuccessResult(parsed: Record<string, unknown>): boolean {
+  return (
+    asString(parsed.subtype, "") === "success" &&
+    !asBoolean(parsed.is_error, false) &&
+    parsed.num_turns === 0 &&
+    !asString(parsed.result, "").trim()
+  );
+}
+
+/**
+ * Classify one stream-json line for terminal result cleanup. Claude Code can
+ * start another turn after a result, and it emits `system/init` at the start of
+ * each turn. Other system events are bookkeeping.
+ */
+export function classifyClaudeStreamLine(
+  line: string,
+  stream: "stdout" | "stderr",
+): TerminalResultCleanupLineKind | null {
+  if (stream !== "stdout") return null;
+  const event = parseJson(line.trim());
+  if (!event) return null;
+  switch (asString(event.type, "")) {
+    case "result":
+      return isClaudeEmptySuccessResult(event) ? "empty_result" : "terminal_result";
+    case "assistant":
+    case "stream_event":
+      return "activity";
+    case "user": {
+      const content = parseObject(event.message).content;
+      return Array.isArray(content) && content.some((block) => asString(parseObject(block).type, "") === "tool_result")
+        ? "activity"
+        : null;
+    }
+    case "system":
+      return asString(event.subtype, "") === "init" ? "turn_start" : null;
+    default:
+      return null;
+  }
+}
+
 export function parseClaudeStreamJson(stdout: string) {
   return createClaudeStreamParser()(stdout);
 }
@@ -74,7 +114,8 @@ export function parseClaudeStreamJson(stdout: string) {
 export function createClaudeStreamParser() {
   let sessionId: string | null = null;
   let model = "";
-  let finalResult: Record<string, unknown> | null = null;
+  let lastResult: Record<string, unknown> | null = null;
+  let lastEmptyResult: Record<string, unknown> | null = null;
   let promptBlockedReason: string | null = null;
   const assistantTexts: string[] = [];
   const messageUsage = new Map<string, UsageSummary>();
@@ -133,11 +174,13 @@ export function createClaudeStreamParser() {
       }
 
       if (type === "result") {
-        finalResult = event;
+        if (isClaudeEmptySuccessResult(event)) lastEmptyResult = event;
+        else lastResult = event;
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
       }
     }
 
+    const finalResult = lastResult ?? lastEmptyResult;
     if (!finalResult) {
       return {
         sessionId,
@@ -256,28 +299,36 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
-
-  // The legacy login-prompt markers keep their broad scope. They match against
-  // every output line, which includes the parsed result, the parsed errors, and
-  // the raw stdout and stderr.
-  const promptLines = [resultText, ...extractClaudeErrorMessages(parsed ?? {}), input.stdout, input.stderr]
-    .join("\n")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const loginPrompt = promptLines.some((line) => CLAUDE_LOGIN_PROMPT_RE.test(line));
-
-  // The token-failure markers match only against the parsed terminal fields of
-  // a failed run. The raw stdout is untrusted, so a model that prints a token
-  // phrase, or a successful run that repeats one, does not flip the classifier.
-  const tokenFailure =
-    parsed !== null &&
-    claudeResultIndicatesAuthFailure(parsed) &&
-    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+  const terminalFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
+  // A turn-budget stop can carry the model's last answer in result. Keep that
+  // prose out of both auth scans, while retaining explicit provider errors.
+  const terminalText = terminalFailed
+    ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
+    : "";
+  // Plain startup output and failed-run stderr can carry a CLI login prompt.
+  // JSON transcript records and diagnostics after success are not auth evidence.
+  const isPlainLine = (line: string) => {
+    try {
+      JSON.parse(line);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const stdoutLines = parsed === null
+    ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
+    : [];
+  const stderrLines = parsed === null || terminalFailed
+    ? input.stderr.split(/\r?\n/).filter(isPlainLine)
+    : [];
+  const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
+  const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
+  const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  const unauthorizedStatus = parsed !== null &&
+    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   return {
-    requiresLogin: loginPrompt || tokenFailure,
+    requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
   };
 }

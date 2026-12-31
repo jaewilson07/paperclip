@@ -71,6 +71,7 @@ import {
   claudeModelUsageTotals,
   claudeModelReceipts,
   parseClaudeStreamJson, createClaudeStreamParser,
+  classifyClaudeStreamLine, isClaudeEmptySuccessResult,
   describeClaudeFailure,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
@@ -502,6 +503,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const terminalResultCleanupGraceMs = Math.max(
     0,
     asNumber(config.terminalResultCleanupGraceMs, 5_000),
+  );
+  // Limit from the first result, for a process that keeps working after it.
+  // Follow-up turns run tests and fixes, so the default allows several long
+  // commands. It still ends a run that has no `timeoutSec`.
+  const configuredMaxWaitMs = asNumber(config.terminalResultCleanupMaxWaitMs, 0);
+  const terminalResultCleanupMaxWaitMs = Math.max(
+    terminalResultCleanupGraceMs,
+    configuredMaxWaitMs > 0 ? configuredMaxWaitMs : 30 * 60 * 1000,
   );
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
@@ -998,7 +1007,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
           provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
-            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage),
+            complete: parsed.resultJson !== null && !isClaudeEmptySuccessResult(parsed.resultJson) };
       });
       const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
         onProcessStopped: providerStop.beginInvocation(),
@@ -1014,7 +1024,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
         terminalResultCleanup: {
           graceMs: terminalResultCleanupGraceMs,
-          hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
+          maxWaitMs: terminalResultCleanupMaxWaitMs,
+          classifyLine: classifyClaudeStreamLine,
         },
         localProcessSandbox,
       });
@@ -1212,8 +1223,22 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)
         : null;
+      const cleanup = proc.terminalResultCleanup;
+      // The CLI finished its work and then stayed alive, so the exit status only
+      // records our own signal.
+      const stoppedAfterSuccess =
+        parsedSucceeded &&
+        !isClaudeEmptySuccessResult(parsed) &&
+        !proc.errorCode &&
+        cleanup?.childRunning === true &&
+        !cleanup.interruptedTurn &&
+        (proc.signal === "SIGTERM" || proc.signal === "SIGKILL" || proc.exitCode === 143 || proc.exitCode === 137);
+      // The wait limit stopped a later turn, so the earlier success is stale.
+      const interruptedAfterSuccess = parsedSucceeded && cleanup?.interruptedTurn === true;
       const errorMessage = promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
+        : interruptedAfterSuccess
+        ? "Claude was stopped in the middle of a turn: it did not finish within the wait limit after its first result."
         : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
         : null;
@@ -1253,6 +1278,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // first. A lost duplex control channel surfaces the typed
         // `duplex_channel_lost` code before any provider classification.
         ? proc.errorCode
+        : interruptedAfterSuccess
+        ? "claude_post_result_max_wait"
         : loginMeta.requiresLogin
         ? "claude_auth_required"
         // Structured CLI signals outrank the model-not-found detector, which
@@ -1305,8 +1332,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       };
 
       return {
-        exitCode: proc.exitCode,
-        signal: proc.signal,
+        exitCode: stoppedAfterSuccess ? 0 : proc.exitCode,
+        signal: stoppedAfterSuccess ? null : proc.signal,
         timedOut: false,
         usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
         errorMessage,

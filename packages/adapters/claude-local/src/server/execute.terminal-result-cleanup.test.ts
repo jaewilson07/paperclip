@@ -1,0 +1,207 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { runAdapterExecutionTargetProcess } = vi.hoisted(() => ({
+  runAdapterExecutionTargetProcess: vi.fn(),
+}));
+
+vi.mock("./acp.js", () => ({
+  createClaudeAcpExecutor: () => vi.fn(),
+  resolveClaudeExecutionEngineForRun: async () => ({ engine: "cli", explicit: true }),
+}));
+
+vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
+  const actual = await vi.importActual<typeof import("@paperclipai/adapter-utils/execution-target")>(
+    "@paperclipai/adapter-utils/execution-target",
+  );
+  return {
+    ...actual,
+    ensureAdapterExecutionTargetCommandResolvable: vi.fn(async () => undefined),
+    ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(async () => undefined),
+    resolveAdapterExecutionTargetCommandForLogs: vi.fn(async () => "claude"),
+    runAdapterExecutionTargetProcess,
+  };
+});
+
+import { runChildProcess, type TerminalResultCleanupOptions } from "@paperclipai/adapter-utils/server-utils";
+import { execute } from "./execute.js";
+
+type Step = [delayMs: number, event: Record<string, unknown>];
+
+const init = { type: "system", subtype: "init", session_id: "claude-session-1", model: "claude-sonnet" };
+const success = {
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  num_turns: 3,
+  result: "All done.",
+  session_id: "claude-session-1",
+};
+const emptyResult = { ...success, num_turns: 0, result: "" };
+const failure = { ...success, subtype: "error_during_execution", is_error: true, result: "boom" };
+const work = { type: "assistant", message: { content: [{ type: "text", text: "Reading the test." }] } };
+const unauthorizedToolOutput = {
+  type: "user",
+  message: { content: [{ type: "tool_result", content: "HTTP 401 unauthorized" }] },
+};
+
+// Drives the real runChildProcess with the cleanup options that execute() passes,
+// with a Node script standing in for the Claude CLI.
+function fakeClaude(steps: Step[], options: { exitCode?: number } = {}) {
+  const script = [
+    // Claude Code exits 143 on SIGTERM. Windows cannot deliver the signal.
+    "process.on('SIGTERM', () => process.exit(143));",
+    `const steps = ${JSON.stringify(steps)};`,
+    "(async () => {",
+    "  for (const [delay, event] of steps) {",
+    "    await new Promise((r) => setTimeout(r, delay));",
+    "    process.stdout.write(JSON.stringify(event) + '\\n');",
+    "  }",
+    options.exitCode === undefined ? "  setInterval(() => {}, 1000);" : `  process.exitCode = ${options.exitCode};`,
+    "})();",
+  ].join("\n");
+  runAdapterExecutionTargetProcess.mockImplementation(
+    async (
+      runId: string,
+      _target: unknown,
+      _command: string,
+      args: string[],
+      opts: {
+        timeoutSec: number;
+        onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+        terminalResultCleanup?: TerminalResultCleanupOptions;
+      },
+    ) => {
+      if (args.includes("--version")) {
+        return { exitCode: 0, signal: null, timedOut: false, stdout: "2.1.284 (Claude Code)", stderr: "" };
+      }
+      return runChildProcess(runId, process.execPath, ["-e", script], {
+        cwd: process.cwd(),
+        env: {},
+        timeoutSec: opts.timeoutSec,
+        graceSec: 1,
+        onLog: opts.onLog,
+        terminalResultCleanup: opts.terminalResultCleanup,
+      });
+    },
+  );
+}
+
+function run(config: Record<string, unknown> = {}) {
+  return execute({
+    runId: `run-${Math.random()}`,
+    agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+    config: { engine: "cli", terminalResultCleanupGraceMs: 500, ...config },
+    context: {},
+    onLog: vi.fn(async () => {}),
+  });
+}
+
+const succeeded = { exitCode: 0, signal: null, timedOut: false, errorMessage: null, errorCode: null };
+
+describe("claude_local terminal result cleanup", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("reports a finished run that was cleaned up as succeeded and keeps the evidence", async () => {
+    fakeClaude([[0, init], [0, success]]);
+
+    const result = await run();
+
+    expect(result).toMatchObject(succeeded);
+    expect(result.resultJson?.unmanagedBackgroundTask).toMatchObject({
+      stopped: true,
+      stopReason: "unmanaged_background_task_stopped",
+    });
+  });
+
+  it("does not cut off the turn that follows a background task notification", async () => {
+    fakeClaude([
+      [0, init],
+      [0, success],
+      [50, { type: "system", subtype: "task_notification" }],
+      [0, init],
+      [900, work],
+      [900, { ...success, result: "Fixed the failing test." }],
+    ]);
+
+    const result = await run();
+
+    expect(result).toMatchObject(succeeded);
+    expect(result.resultJson?.result).toBe("Fixed the failing test.");
+  });
+
+  it("does not arm on the stale empty result of a resumed session", async () => {
+    fakeClaude([[0, init], [0, emptyResult], [900, init], [0, work], [0, success]]);
+
+    const result = await run();
+
+    expect(result).toMatchObject(succeeded);
+    expect(result.summary).toBe("All done.");
+  });
+
+  it("does not report claude_auth_required for tool output of a successful run", async () => {
+    fakeClaude([[0, init], [0, unauthorizedToolOutput], [0, success]]);
+
+    expect(await run()).toMatchObject(succeeded);
+  });
+
+  it("still reports claude_auth_required for a real login failure", async () => {
+    fakeClaude([[0, init], [0, { ...failure, result: "Invalid API key · Please run /login" }]], { exitCode: 1 });
+
+    expect(await run()).toMatchObject({ exitCode: 1, errorCode: "claude_auth_required" });
+  });
+
+  it("keeps an error result failed after a cleanup kill", async () => {
+    fakeClaude([[0, init], [0, failure]]);
+
+    const result = await run();
+
+    expect(result.errorMessage).toContain("boom");
+    expect(result.exitCode === 0 && result.signal === null).toBe(false);
+  });
+
+  it("keeps a real timeout timed out", async () => {
+    fakeClaude([[0, init], [0, success], [50, work]]);
+
+    expect(await run({ timeoutSec: 2 })).toMatchObject({ timedOut: true, errorCode: "timeout" });
+  });
+
+  it("does not report plain success when the hard cap stops an active turn", async () => {
+    const busy: Step[] = Array.from({ length: 80 }, () => [100, work]);
+    fakeClaude([[0, init], [0, success], ...busy]);
+
+    const result = await run({ terminalResultCleanupMaxWaitMs: 1_500 });
+
+    expect(result.errorCode).toBe("claude_post_result_max_wait");
+    expect(result.errorMessage).toContain("stopped in the middle of a turn");
+    expect(result.exitCode === 0 && result.signal === null).toBe(false);
+    expect(result.sessionId).toBe("claude-session-1");
+    expect(result.resultJson?.unmanagedBackgroundTask).toMatchObject({ trigger: "max_wait" });
+  });
+
+  it("keeps a non-zero exit without a result failed", async () => {
+    fakeClaude([[0, init], [0, work]], { exitCode: 1 });
+
+    const result = await run();
+
+    expect(result.exitCode).toBe(1);
+    expect(result.errorMessage).toBeTruthy();
+  });
+
+  it("keeps the exit code when the CLI had already exited before the cleanup", async () => {
+    runAdapterExecutionTargetProcess.mockImplementation(
+      async (_runId: string, _target: unknown, _command: string, args: string[]) => ({
+        exitCode: args.includes("--version") ? 0 : 143,
+        signal: null,
+        timedOut: false,
+        stdout: args.includes("--version") ? "2.1.284 (Claude Code)" : `${JSON.stringify(success)}\n`,
+        stderr: "",
+        terminalResultCleanup: { stopped: true, childRunning: false, interruptedTurn: false },
+      }),
+    );
+
+    expect((await run()).exitCode).toBe(143);
+  });
+});

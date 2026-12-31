@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   claudeModelUsageTotals,
   parseClaudeStreamJson,
+  classifyClaudeStreamLine,
   detectClaudeLoginRequired,
   extractClaudeRetryNotBefore,
   isClaudeProviderQuotaError,
@@ -579,5 +580,82 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usage).toEqual({ inputTokens: 35, cachedInputTokens: 40, outputTokens: 9 });
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
+  });
+});
+
+const emptyResult = {
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  num_turns: 0,
+  result: "",
+};
+const realResult = { type: "result", subtype: "success", is_error: false, num_turns: 3, result: "All done." };
+
+describe("classifyClaudeStreamLine", () => {
+  const classify = (event: unknown) => classifyClaudeStreamLine(JSON.stringify(event), "stdout");
+
+  it("separates results, turn starts, work and bookkeeping", () => {
+    expect(classify(realResult)).toBe("terminal_result");
+    expect(classify({ type: "result", subtype: "success", result: "" })).toBe("terminal_result");
+    expect(classify(emptyResult)).toBe("empty_result");
+    expect(classify({ ...emptyResult, is_error: true })).toBe("terminal_result");
+    expect(classify({ ...emptyResult, subtype: "error_during_execution" })).toBe("terminal_result");
+    expect(classify({ type: "system", subtype: "init" })).toBe("turn_start");
+    expect(classify({ type: "assistant", message: { content: [{ type: "tool_use" }] } })).toBe("activity");
+    expect(classify({ type: "user", message: { content: [{ type: "tool_result" }] } })).toBe("activity");
+    expect(classify({ type: "stream_event", event: {} })).toBe("activity");
+    for (const subtype of ["background_tasks_changed", "task_updated", "task_notification", "hook_started", "hook_response"]) {
+      expect(classify({ type: "system", subtype })).toBeNull();
+    }
+    expect(classifyClaudeStreamLine("plain text", "stdout")).toBeNull();
+    expect(classifyClaudeStreamLine(JSON.stringify(realResult), "stderr")).toBeNull();
+  });
+});
+
+describe("parseClaudeStreamJson with several results", () => {
+  const parse = (...events: unknown[]) => parseClaudeStreamJson(events.map((e) => JSON.stringify(e)).join("\n"));
+
+  it("uses the real result when an empty zero-turn result follows it", () => {
+    expect(parse(realResult, emptyResult).resultJson).toMatchObject({ result: "All done." });
+  });
+
+  it("uses the real result when an empty zero-turn result precedes it", () => {
+    expect(parse(emptyResult, realResult).resultJson).toMatchObject({ result: "All done." });
+  });
+
+  it("keeps the empty result when it is the only one", () => {
+    expect(parse(emptyResult).resultJson).toMatchObject({ num_turns: 0 });
+  });
+
+  it("uses a later zero-turn error", () => {
+    expect(parse(realResult, { ...emptyResult, is_error: true }).resultJson).toMatchObject({ is_error: true });
+  });
+});
+
+describe("detectClaudeLoginRequired evidence", () => {
+  const toolOutput = JSON.stringify({
+    type: "user",
+    message: { content: [{ type: "tool_result", content: "HTTP 401 unauthorized" }] },
+  });
+
+  it("ignores transcript records of a successful run", () => {
+    expect(detectClaudeLoginRequired({ parsed: realResult, stdout: toolOutput, stderr: "" }).requiresLogin).toBe(false);
+  });
+
+  it("ignores transcript records when there is no result", () => {
+    expect(detectClaudeLoginRequired({ parsed: null, stdout: toolOutput, stderr: "" }).requiresLogin).toBe(false);
+  });
+
+  it("detects a failed result that asks for a login", () => {
+    const parsed = { type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login" };
+    expect(detectClaudeLoginRequired({ parsed, stdout: toolOutput, stderr: "" }).requiresLogin).toBe(true);
+  });
+
+  it("detects a plain login prompt with no result", () => {
+    for (const stream of ["stdout", "stderr"] as const) {
+      const input = { parsed: null, stdout: "", stderr: "", [stream]: "Please run claude login" };
+      expect(detectClaudeLoginRequired(input).requiresLogin).toBe(true);
+    }
   });
 });

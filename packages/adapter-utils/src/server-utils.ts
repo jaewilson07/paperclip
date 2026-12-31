@@ -69,9 +69,31 @@ export interface RunProcessResult {
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
 }
 
+// What one complete output line means for terminal result cleanup.
+export type TerminalResultCleanupLineKind =
+  // The process reported a result. The grace timer starts again.
+  | "terminal_result"
+  // A turn ended without doing work. It restarts the grace timer only after an
+  // earlier terminal result.
+  | "empty_result"
+  // A new turn started. The pending kill is cancelled.
+  | "turn_start"
+  // The process is working in a turn. The pending kill is cancelled, and a kill
+  // before the next result counts as an interrupted turn.
+  | "activity";
+
 export interface TerminalResultCleanupOptions {
-  hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
+  // Latches on the first match. Ignored when `classifyLine` is set.
+  hasTerminalResult?: (output: { stdout: string; stderr: string }) => boolean;
+  // Classifies each complete output line once. Use it for a process that can
+  // continue to work after a terminal result.
+  classifyLine?: (
+    line: string,
+    stream: "stdout" | "stderr",
+  ) => TerminalResultCleanupLineKind | null;
   graceMs?: number;
+  // Hard limit from the first terminal result. Only used with `classifyLine`.
+  maxWaitMs?: number;
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
@@ -87,6 +109,12 @@ export interface TerminalResultCleanupEvidence {
   terminalResultSeen: boolean;
   signal: NodeJS.Signals | null;
   forceKilled: boolean;
+  trigger: "grace" | "max_wait";
+  // False when the direct child had already exited and only the rest of its
+  // process group was left.
+  childRunning: boolean;
+  // True when the kill stopped work that started after the last result.
+  interruptedTurn: boolean;
 }
 
 interface RunningProcess {
@@ -4962,17 +4990,141 @@ export async function runChildProcess(
         let terminalCleanupKillTimer: NodeJS.Timeout | null = null;
         let terminalResultStdoutScanOffset = 0;
         let terminalResultStderrScanOffset = 0;
+        let terminalCleanupMaxWaitTimer: NodeJS.Timeout | null = null;
+        let terminalCleanupTrigger: "grace" | "max_wait" = "grace";
+        let terminalCleanupChildRunning = false;
+        let terminalCleanupInterruptedTurn = false;
+        let turnActive = false;
+        let childExited = false;
+        let pendingLogWrites = 0;
+        const classifyLine = opts.terminalResultCleanup?.classifyLine;
+        const pendingLines = {
+          stdout: { parts: [] as string[], length: 0, overflow: false },
+          stderr: { parts: [] as string[], length: 0, overflow: false },
+        };
+
+        const clearTerminalGraceTimer = () => {
+          if (terminalCleanupTimer) clearTimeout(terminalCleanupTimer);
+          terminalCleanupTimer = null;
+        };
 
         const clearTerminalCleanupTimers = () => {
           if (terminalCleanupTimer) clearTimeout(terminalCleanupTimer);
           if (terminalCleanupKillTimer) clearTimeout(terminalCleanupKillTimer);
+          if (terminalCleanupMaxWaitTimer) clearTimeout(terminalCleanupMaxWaitTimer);
           terminalCleanupTimer = null;
           terminalCleanupKillTimer = null;
+          terminalCleanupMaxWaitTimer = null;
+        };
+
+        const startTerminalCleanup = (trigger: "grace" | "max_wait") => {
+          if (terminalCleanupStarted || timedOut) return;
+          clearTerminalCleanupTimers();
+          terminalCleanupStarted = true;
+          terminalCleanupTrigger = trigger;
+          terminalCleanupChildRunning =
+            child.exitCode === null && child.signalCode === null;
+          terminalCleanupInterruptedTurn =
+            terminalCleanupChildRunning && turnActive;
+          terminalCleanupSignal = "SIGTERM";
+          signalRunningProcess({ child, processGroupId }, "SIGTERM");
+          terminalCleanupKillTimer = setTimeout(
+            () => {
+              terminalCleanupKillTimer = null;
+              terminalCleanupSignal = "SIGKILL";
+              terminalCleanupForceKilled = true;
+              signalRunningProcess({ child, processGroupId }, "SIGKILL");
+            },
+            Math.max(1, opts.graceSec) * 1000,
+          );
+        };
+
+        const armTerminalGraceTimer = () => {
+          if (terminalCleanupTimer || terminalCleanupStarted || timedOut) return;
+          const graceMs = Math.max(
+            0,
+            opts.terminalResultCleanup?.graceMs ?? 5_000,
+          );
+          terminalCleanupTimer = setTimeout(() => {
+            terminalCleanupTimer = null;
+            // Output is paused while a log write is pending, so newer activity
+            // can still be unread. Wait for another grace period.
+            if (classifyLine && pendingLogWrites > 0) {
+              armTerminalGraceTimer();
+              return;
+            }
+            startTerminalCleanup("grace");
+          }, graceMs);
+        };
+
+        const applyTerminalLine = (
+          line: string,
+          stream: "stdout" | "stderr",
+        ) => {
+          if (!classifyLine || terminalCleanupStarted || timedOut) return;
+          let kind: TerminalResultCleanupLineKind | null;
+          try {
+            kind = classifyLine(line, stream);
+          } catch (err) {
+            onLogError(err, runId, "failed to inspect terminal adapter output");
+            return;
+          }
+          if (kind === "terminal_result") {
+            terminalResultSeen = true;
+            turnActive = false;
+            clearTerminalGraceTimer();
+            armTerminalGraceTimer();
+            const maxWaitMs = opts.terminalResultCleanup?.maxWaitMs;
+            if (maxWaitMs !== undefined && !terminalCleanupMaxWaitTimer) {
+              terminalCleanupMaxWaitTimer = setTimeout(
+                () => startTerminalCleanup("max_wait"),
+                Math.max(0, maxWaitMs),
+              );
+            }
+          } else if (kind === "empty_result") {
+            turnActive = false;
+            if (terminalResultSeen) armTerminalGraceTimer();
+          } else if (kind !== null && !childExited) {
+            if (kind === "activity") turnActive = true;
+            clearTerminalGraceTimer();
+          }
+        };
+
+        // Splits only the new chunk, so each character is read once and an event
+        // split across chunks is seen whole.
+        const consumeTerminalOutput = (
+          text: string,
+          stream: "stdout" | "stderr",
+        ) => {
+          if (!classifyLine) return;
+          const pending = pendingLines[stream];
+          let start = 0;
+          for (
+            let end = text.indexOf("\n");
+            end !== -1;
+            end = text.indexOf("\n", start)
+          ) {
+            pending.parts.push(text.slice(start, end));
+            if (!pending.overflow) applyTerminalLine(pending.parts.join(""), stream);
+            pending.parts = [];
+            pending.length = 0;
+            pending.overflow = false;
+            start = end + 1;
+          }
+          const rest = text.slice(start);
+          if (!rest || pending.overflow) return;
+          pending.parts.push(rest);
+          pending.length += rest.length;
+          if (pending.length > MAX_CAPTURE_BYTES) {
+            pending.parts = [];
+            pending.overflow = true;
+          }
         };
 
         const maybeArmTerminalResultCleanup = () => {
           const terminalCleanup = opts.terminalResultCleanup;
           if (!terminalCleanup || terminalCleanupStarted || timedOut) return;
+          if (classifyLine) return;
           if (!terminalResultSeen) {
             const stdoutStart = Math.max(
               0,
@@ -4997,7 +5149,7 @@ export async function runChildProcess(
               return;
             try {
               terminalResultSeen =
-                terminalCleanup.hasTerminalResult(scanOutput);
+                terminalCleanup.hasTerminalResult?.(scanOutput) ?? false;
             } catch (err) {
               onLogError(
                 err,
@@ -5006,26 +5158,7 @@ export async function runChildProcess(
               );
             }
           }
-          if (!terminalResultSeen) return;
-
-          if (terminalCleanupTimer) return;
-          const graceMs = Math.max(0, terminalCleanup.graceMs ?? 5_000);
-          terminalCleanupTimer = setTimeout(() => {
-            terminalCleanupTimer = null;
-            if (terminalCleanupStarted || timedOut) return;
-            terminalCleanupStarted = true;
-            terminalCleanupSignal = "SIGTERM";
-            signalRunningProcess({ child, processGroupId }, "SIGTERM");
-            terminalCleanupKillTimer = setTimeout(
-              () => {
-                terminalCleanupKillTimer = null;
-                terminalCleanupSignal = "SIGKILL";
-                terminalCleanupForceKilled = true;
-                signalRunningProcess({ child, processGroupId }, "SIGKILL");
-              },
-              Math.max(1, opts.graceSec) * 1000,
-            );
-          }, graceMs);
+          if (terminalResultSeen) armTerminalGraceTimer();
         };
 
         const timeout =
@@ -5049,13 +5182,16 @@ export async function runChildProcess(
           readable.pause();
           const text = String(chunk);
           stdout = appendWithCap(stdout, text);
+          consumeTerminalOutput(text, "stdout");
           maybeArmTerminalResultCleanup();
+          pendingLogWrites += 1;
           logChain = logChain
             .then(() => opts.onLog("stdout", text))
             .catch((err) =>
               onLogError(err, runId, "failed to append stdout log chunk"),
             )
             .finally(() => {
+              pendingLogWrites -= 1;
               maybeArmTerminalResultCleanup();
               resumeReadable(readable);
             });
@@ -5067,13 +5203,16 @@ export async function runChildProcess(
           readable.pause();
           const text = String(chunk);
           stderr = appendWithCap(stderr, text);
+          consumeTerminalOutput(text, "stderr");
           maybeArmTerminalResultCleanup();
+          pendingLogWrites += 1;
           logChain = logChain
             .then(() => opts.onLog("stderr", text))
             .catch((err) =>
               onLogError(err, runId, "failed to append stderr log chunk"),
             )
             .finally(() => {
+              pendingLogWrites -= 1;
               maybeArmTerminalResultCleanup();
               resumeReadable(readable);
             });
@@ -5123,6 +5262,9 @@ export async function runChildProcess(
         });
 
         child.on("exit", () => {
+          childExited = true;
+          // No more turns can follow, so only the grace period applies.
+          if (classifyLine && terminalResultSeen) armTerminalGraceTimer();
           maybeArmTerminalResultCleanup();
         });
 
@@ -5153,6 +5295,9 @@ export async function runChildProcess(
                           terminalResultSeen,
                           signal: terminalCleanupSignal,
                           forceKilled: terminalCleanupForceKilled,
+                          trigger: terminalCleanupTrigger,
+                          childRunning: terminalCleanupChildRunning,
+                          interruptedTurn: terminalCleanupInterruptedTurn,
                         }
                       : null,
                   });
