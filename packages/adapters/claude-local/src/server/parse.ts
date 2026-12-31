@@ -308,11 +308,15 @@ export function detectClaudeLoginRequired(input: {
   stdout: string;
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
-  const parsed = input.parsed ?? null;
+  // With no result event, the caller can pass the only stream event instead.
+  const streamEvent = ["system", "assistant", "user", "stream_event"].includes(asString(input.parsed?.type, ""));
+  const parsed = streamEvent ? null : input.parsed ?? null;
   const terminalFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
+  // A result that states neither success nor failure is not proof of success.
+  const scanResult = terminalFailed || (parsed !== null && !asString(parsed.subtype, "") && parsed.is_error === undefined);
   // A turn-budget stop can carry the model's last answer in result. Keep that
   // prose out of both auth scans, while retaining explicit provider errors.
-  const terminalText = terminalFailed
+  const terminalText = scanResult
     ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
     : "";
   // Plain startup output and failed-run stderr can carry a CLI login prompt.
@@ -328,17 +332,22 @@ export function detectClaudeLoginRequired(input: {
   const stdoutLines = parsed === null
     ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
     : [];
-  const stderrLines = parsed === null || terminalFailed
+  const stderrLines = parsed === null || scanResult
     ? input.stderr.split(/\r?\n/).filter(isPlainLine)
     : [];
   const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
   const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
   const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  // The CLI sets this field on the event itself, so tool output cannot forge it.
+  const assistantAuthError = parsed === null && input.stdout.split(/\r?\n/).some((line) => {
+    const event = parseJson(line.trim());
+    return event?.type === "assistant" && event.error === "authentication_failed";
+  });
   const unauthorizedStatus = parsed !== null &&
     (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   return {
-    requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,
+    requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus || assistantAuthError,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
   };
 }

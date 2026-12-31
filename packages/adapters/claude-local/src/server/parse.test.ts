@@ -665,3 +665,36 @@ describe("detectClaudeLoginRequired evidence", () => {
     }
   });
 });
+
+describe("detectClaudeLoginRequired without a usable result", () => {
+  const init = { type: "system", subtype: "init", session_id: "s1" };
+  const authError = {
+    type: "assistant",
+    error: "authentication_failed",
+    message: { content: [{ type: "text", text: "Failed to authenticate." }] },
+  };
+  const lines = (...events: object[]) => events.map((event) => JSON.stringify(event)).join("\n");
+
+  it("reads a stderr login prompt when stdout holds only the init event", () => {
+    const input = { parsed: init, stdout: lines(init), stderr: "Please run claude login" };
+    expect(detectClaudeLoginRequired(input).requiresLogin).toBe(true);
+  });
+
+  it.each([
+    ["only that event", authError, lines(authError)],
+    ["an init event before it", null, lines(init, authError)],
+  ])("detects an assistant authentication error with %s", (_name, parsed, stdout) => {
+    expect(detectClaudeLoginRequired({ parsed, stdout, stderr: "" }).requiresLogin).toBe(true);
+  });
+
+  it("detects a login request in a result without is_error or subtype", () => {
+    const parsed = { type: "result", result: "Please run /login" };
+    expect(detectClaudeLoginRequired({ parsed, stdout: lines(parsed), stderr: "" }).requiresLogin).toBe(true);
+  });
+
+  it("ignores an earlier authentication error when the run then succeeded", () => {
+    const parsed = { type: "result", subtype: "success", is_error: false, result: "Done." };
+    const input = { parsed, stdout: lines(authError, parsed), stderr: "" };
+    expect(detectClaudeLoginRequired(input).requiresLogin).toBe(false);
+  });
+});

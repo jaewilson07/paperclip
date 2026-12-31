@@ -101,6 +101,9 @@ export interface TerminalResultCleanupOptions {
   graceMs?: number;
   // Hard limit from the first terminal result. Only used with `classifyLine`.
   maxWaitMs?: number;
+  // Limit after an "empty_result" for a turn to start, while no terminal result
+  // exists. Only used with `classifyLine`.
+  emptyResultWaitMs?: number;
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
@@ -116,7 +119,7 @@ export interface TerminalResultCleanupEvidence {
   terminalResultSeen: boolean;
   signal: NodeJS.Signals | null;
   forceKilled: boolean;
-  trigger: "grace" | "max_wait";
+  trigger: "grace" | "max_wait" | "empty_result";
   // False when the direct child had already exited and only the rest of its
   // process group was left.
   childRunning: boolean;
@@ -189,6 +192,11 @@ export const runningProcesses = new Map<string, RunningProcess>();
 export const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 export const MAX_EXCERPT_BYTES = 32 * 1024;
 const TERMINAL_RESULT_SCAN_OVERLAP_CHARS = 64 * 1024;
+
+// Node runs a longer delay after 1 ms.
+function timerDelayMs(ms: number): number {
+  return Math.min(Math.max(0, ms), 2_147_483_647);
+}
 const DEFAULT_PAPERCLIP_INSTANCE_ID = "default";
 const PATH_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/;
 const SENSITIVE_ENV_KEY =
@@ -5000,7 +5008,9 @@ export async function runChildProcess(
         let terminalResultStdoutScanOffset = 0;
         let terminalResultStderrScanOffset = 0;
         let terminalCleanupMaxWaitTimer: NodeJS.Timeout | null = null;
-        let terminalCleanupTrigger: "grace" | "max_wait" = "grace";
+        let terminalCleanupTrigger: TerminalResultCleanupEvidence["trigger"] = "grace";
+        let terminalCleanupEmptyResultTimer: NodeJS.Timeout | null = null;
+        let emptyResultSeen = false;
         let terminalCleanupChildRunning = false;
         let terminalCleanupInterruptedTurn = false;
         let terminalCleanupBackgroundWorkOutstanding = false;
@@ -5019,6 +5029,11 @@ export async function runChildProcess(
           terminalCleanupTimer = null;
         };
 
+        const clearEmptyResultTimer = () => {
+          if (terminalCleanupEmptyResultTimer) clearTimeout(terminalCleanupEmptyResultTimer);
+          terminalCleanupEmptyResultTimer = null;
+        };
+
         const clearTerminalCleanupTimers = () => {
           if (terminalCleanupTimer) clearTimeout(terminalCleanupTimer);
           if (terminalCleanupKillTimer) clearTimeout(terminalCleanupKillTimer);
@@ -5026,9 +5041,10 @@ export async function runChildProcess(
           terminalCleanupTimer = null;
           terminalCleanupKillTimer = null;
           terminalCleanupMaxWaitTimer = null;
+          clearEmptyResultTimer();
         };
 
-        const startTerminalCleanup = (trigger: "grace" | "max_wait") => {
+        const startTerminalCleanup = (trigger: TerminalResultCleanupEvidence["trigger"]) => {
           if (terminalCleanupStarted || timedOut) return;
           clearTerminalCleanupTimers();
           terminalCleanupStarted = true;
@@ -5048,16 +5064,14 @@ export async function runChildProcess(
               terminalCleanupForceKilled = true;
               signalRunningProcess({ child, processGroupId }, "SIGKILL");
             },
-            Math.max(1, opts.graceSec) * 1000,
+            timerDelayMs(Math.max(1, opts.graceSec) * 1000),
           );
         };
 
+        const terminalGraceMs = timerDelayMs(opts.terminalResultCleanup?.graceMs ?? 5_000);
+
         const armTerminalGraceTimer = () => {
           if (terminalCleanupTimer || terminalCleanupStarted || timedOut) return;
-          const graceMs = Math.max(
-            0,
-            opts.terminalResultCleanup?.graceMs ?? 5_000,
-          );
           terminalCleanupTimer = setTimeout(() => {
             terminalCleanupTimer = null;
             // Output is paused while a log write is pending, so newer activity
@@ -5067,7 +5081,27 @@ export async function runChildProcess(
               return;
             }
             startTerminalCleanup("grace");
-          }, graceMs);
+          }, terminalGraceMs);
+        };
+
+        // A process that reported only empty results has no terminal result, so
+        // no other timer covers it. An exited child cannot start a turn.
+        const armEmptyResultTimer = (
+          delayMs = childExited
+            ? terminalGraceMs
+            : opts.terminalResultCleanup?.emptyResultWaitMs,
+        ) => {
+          if (terminalCleanupEmptyResultTimer || terminalCleanupStarted || timedOut) return;
+          if (!emptyResultSeen || terminalResultSeen) return;
+          if (opts.terminalResultCleanup?.emptyResultWaitMs === undefined || delayMs === undefined) return;
+          terminalCleanupEmptyResultTimer = setTimeout(() => {
+            terminalCleanupEmptyResultTimer = null;
+            if (pendingLogWrites > 0) {
+              armEmptyResultTimer(terminalGraceMs);
+              return;
+            }
+            startTerminalCleanup("empty_result");
+          }, timerDelayMs(delayMs));
         };
 
         // An exited child cannot finish a turn or a background task, so only the
@@ -5094,25 +5128,31 @@ export async function runChildProcess(
             case "terminal_result": {
               terminalResultSeen = true;
               turnActive = false;
+              clearEmptyResultTimer();
               clearTerminalGraceTimer();
               armTerminalGraceTimerIfIdle();
               const maxWaitMs = opts.terminalResultCleanup?.maxWaitMs;
               if (maxWaitMs !== undefined && !terminalCleanupMaxWaitTimer) {
                 terminalCleanupMaxWaitTimer = setTimeout(
                   () => startTerminalCleanup("max_wait"),
-                  Math.max(0, maxWaitMs),
+                  timerDelayMs(maxWaitMs),
                 );
               }
               return;
             }
             case "empty_result":
               turnActive = false;
+              emptyResultSeen = true;
               armTerminalGraceTimerIfIdle();
+              armEmptyResultTimer();
               return;
             case "turn_start":
             case "activity":
               turnActive = true;
-              if (!childExited) clearTerminalGraceTimer();
+              if (!childExited) {
+                clearTerminalGraceTimer();
+                clearEmptyResultTimer();
+              }
               return;
             case "side_activity":
               clearTerminalGraceTimer();
@@ -5210,9 +5250,9 @@ export async function runChildProcess(
                   () => {
                     signalRunningProcess({ child, processGroupId }, "SIGKILL");
                   },
-                  Math.max(1, opts.graceSec) * 1000,
+                  timerDelayMs(Math.max(1, opts.graceSec) * 1000),
                 );
-              }, opts.timeoutSec * 1000)
+              }, timerDelayMs(opts.timeoutSec * 1000))
             : null;
 
         child.stdout?.on("data", (chunk: unknown) => {
@@ -5303,7 +5343,12 @@ export async function runChildProcess(
         child.on("exit", () => {
           childExited = true;
           // No more turns can follow, so only the grace period applies.
-          if (classifyLine) armTerminalGraceTimerIfIdle();
+          if (classifyLine) {
+            armTerminalGraceTimerIfIdle();
+            // Replace a longer wait with the grace period.
+            clearEmptyResultTimer();
+            armEmptyResultTimer();
+          }
           maybeArmTerminalResultCleanup();
         });
 

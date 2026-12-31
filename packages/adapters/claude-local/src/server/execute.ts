@@ -517,6 +517,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     terminalResultCleanupGraceMs,
     configuredMaxWaitMs > 0 ? configuredMaxWaitMs : 45 * 60 * 1000,
   );
+  // Limit after an empty result for the prompt's turn to start. A resume can
+  // still load a large session and connect MCP servers, so the default is far
+  // above a normal start. A started turn cancels it.
+  const configuredEmptyResultWaitMs = asNumber(config.terminalResultCleanupEmptyResultWaitMs, 0);
+  const terminalResultCleanupEmptyResultWaitMs =
+    configuredEmptyResultWaitMs > 0 ? configuredEmptyResultWaitMs : 5 * 60 * 1000;
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -1030,6 +1036,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         terminalResultCleanup: {
           graceMs: terminalResultCleanupGraceMs,
           maxWaitMs: terminalResultCleanupMaxWaitMs,
+          emptyResultWaitMs: terminalResultCleanupEmptyResultWaitMs,
           classifyLine: classifyClaudeStreamLine,
         },
         localProcessSandbox,
@@ -1247,8 +1254,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : cleanup?.backgroundWorkOutstanding
         ? "Claude was stopped while background work was still running: it did not finish within the wait limit after its first result."
         : null;
+      // No result describes the prompt, so this is a failure whatever the exit status.
+      const stoppedWithoutPromptTurn =
+        cleanup?.trigger === "empty_result" && isClaudeEmptySuccessResult(parsed);
       const errorMessage = promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
+        : stoppedWithoutPromptTurn
+        ? "Claude returned only an empty result and did not start a turn for the prompt within the wait limit."
         : stoppedAtWaitLimit
         ? stoppedAtWaitLimit
         : failed
@@ -1290,9 +1302,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // first. A lost duplex control channel surfaces the typed
         // `duplex_channel_lost` code before any provider classification.
         ? proc.errorCode
+        : stoppedWithoutPromptTurn
+        ? "claude_empty_result_hang"
         : stoppedAtWaitLimit
         ? "claude_post_result_max_wait"
-        : failed && loginMeta.requiresLogin
+        : !parsedSucceeded && loginMeta.requiresLogin
         ? "claude_auth_required"
         // Structured CLI signals outrank the model-not-found detector, which
         // scans the run's full stdout for a literal "model not found" phrase.

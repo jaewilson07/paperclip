@@ -4391,9 +4391,21 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
   // Writes each step after its delay, then stays alive unless `exitCode` is set.
   function runSteps(
     steps: Step[],
-    options: { graceMs?: number; maxWaitMs?: number; exitCode?: number; timeoutSec?: number } = {},
+    options: {
+      graceMs?: number;
+      maxWaitMs?: number;
+      emptyResultWaitMs?: number;
+      exitCode?: number;
+      timeoutSec?: number;
+      graceSec?: number;
+      // Script lines that run before the first step.
+      preamble?: string[];
+      onLog?: () => Promise<void>;
+      onLine?: (line: string) => void;
+    } = {},
   ) {
     const script = [
+      ...(options.preamble ?? []),
       `const steps = ${JSON.stringify(steps)};`,
       "(async () => {",
       "  for (const [delay, text] of steps) {",
@@ -4407,13 +4419,15 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
       cwd: process.cwd(),
       env: {},
       timeoutSec: options.timeoutSec ?? 0,
-      graceSec: 1,
-      onLog: async () => {},
+      graceSec: options.graceSec ?? 1,
+      onLog: options.onLog ?? (async () => {}),
       terminalResultCleanup: {
         graceMs: options.graceMs ?? 400,
         maxWaitMs: options.maxWaitMs ?? 20_000,
+        emptyResultWaitMs: options.emptyResultWaitMs,
         classifyLine: (line, stream) => {
           if (stream !== "stdout") return null;
+          options.onLine?.(line);
           if (line === "RESULT") return "terminal_result";
           if (line === "EMPTY") return "empty_result";
           if (line === "TURN") return "turn_start";
@@ -4523,6 +4537,105 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
 
     expect(result.stdout).not.toContain("LAST");
     expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  // A descendant in the same process group that keeps stdout open.
+  const leaveDescendant =
+    'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" }).unref();';
+
+  it("stops a process that hangs after only an empty result, with timeoutSec 0", async () => {
+    const result = await runSteps([[0, "TURN\nEMPTY\n"]], { emptyResultWaitMs: 800 });
+
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "empty_result",
+      terminalResultSeen: false,
+      childRunning: true,
+    });
+  });
+
+  it.each(["TURN", "WORK"])("cancels the empty-result wait on %s, also for a longer first turn", async (token) => {
+    const result = await runSteps([[0, "EMPTY\n"], [100, `${token}\n`], [1_600, "LAST\nRESULT\n"]], {
+      emptyResultWaitMs: 800,
+    });
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", terminalResultSeen: true });
+  });
+
+  it("does not let background or side output cancel the empty-result wait", async () => {
+    const result = await runSteps([[0, "EMPTY\n"], [50, "BUSY\nSIDE\n"]], { emptyResultWaitMs: 800 });
+
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "empty_result" });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "uses the grace period when the child exits after an empty result and leaves a descendant",
+    async () => {
+      const startedAt = Date.now();
+      const result = await runSteps([[0, "TURN\nEMPTY\nTURN\n"]], {
+        emptyResultWaitMs: 60_000,
+        exitCode: 0,
+        preamble: [leaveDescendant],
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(result.terminalResultCleanup).toMatchObject({ trigger: "empty_result", childRunning: false });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("escalates to SIGKILL when SIGTERM is ignored", async () => {
+    const result = await runSteps([[0, "RESULT\n"]], { preamble: ['process.on("SIGTERM", () => {});'] });
+
+    expect(result.signal).toBe("SIGKILL");
+    expect(result.terminalResultCleanup).toMatchObject({ forceKilled: true, signal: "SIGKILL" });
+  });
+
+  it.skipIf(process.platform === "win32")("does not overflow the SIGKILL delay", async () => {
+    const result = await runSteps([[0, "RESULT\n"]], {
+      graceSec: 3_000_000,
+      preamble: [
+        'process.on("SIGTERM", () => setTimeout(() => { process.stdout.write("BYE\\n"); process.exit(0); }, 500));',
+      ],
+    });
+
+    expect(result.stdout).toContain("BYE");
+    expect(result.terminalResultCleanup).toMatchObject({ forceKilled: false });
+  });
+
+  it.each([
+    ["graceMs", "RESULT\n", { graceMs: 2 ** 31 }],
+    ["maxWaitMs", "BUSY\nRESULT\n", { maxWaitMs: 2 ** 31 }],
+    ["emptyResultWaitMs", "EMPTY\n", { emptyResultWaitMs: 2 ** 31 }],
+    ["timeoutSec", "TURN\n", { timeoutSec: 3_000_000 }],
+  ])("does not overflow the %s timer", async (_name, first, options) => {
+    const result = await runSteps([[0, first], [800, "LAST\n"]], { ...options, exitCode: 0 });
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.timedOut).toBe(false);
+    expect(result.terminalResultCleanup).toBeNull();
+  });
+
+  it("does not stop the process while a log write holds back newer output", async () => {
+    let calls = 0;
+    const result = await runSteps([[0, "RESULT\n"], [100, "TURN\n"], [1_500, "LAST\nRESULT\n"]], {
+      onLog: async () => {
+        calls += 1;
+        if (calls === 1) await new Promise((resolve) => setTimeout(resolve, 1_200));
+      },
+    });
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("skips a line that is larger than the capture limit and reads the next one", async () => {
+    const lengths: number[] = [];
+    const result = await runSteps([], {
+      onLine: (line) => lengths.push(line.length),
+      preamble: ['process.stdout.write("x".repeat(5 * 1024 * 1024) + "\\nRESULT\\n");'],
+    });
+
+    expect(lengths).toEqual(["RESULT".length]);
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace" });
   });
 
   it("measures the hard cap from the first result", async () => {

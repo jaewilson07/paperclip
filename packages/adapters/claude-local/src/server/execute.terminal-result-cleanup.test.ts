@@ -51,8 +51,9 @@ const unauthorizedToolOutput = {
 
 // Drives the real runChildProcess with the cleanup options that execute() passes,
 // with a Node script standing in for the Claude CLI.
-function fakeClaude(steps: Step[], options: { exitCode?: number } = {}) {
+function fakeClaude(steps: Step[], options: { exitCode?: number; stderr?: string } = {}) {
   const script = [
+    `process.stderr.write(${JSON.stringify(options.stderr ?? "")});`,
     // Claude Code exits 143 on SIGTERM. Windows cannot deliver the signal.
     "process.on('SIGTERM', () => process.exit(143));",
     `const steps = ${JSON.stringify(steps)};`,
@@ -91,7 +92,11 @@ function fakeClaude(steps: Step[], options: { exitCode?: number } = {}) {
   );
 }
 
-function run(config: Record<string, unknown> = {}, sessionId: string | null = null) {
+function run(
+  config: Record<string, unknown> = {},
+  sessionId: string | null = null,
+  onUsage?: (receipt: { complete?: boolean }) => Promise<void>,
+) {
   return execute({
     runId: `run-${Math.random()}`,
     agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
@@ -99,6 +104,7 @@ function run(config: Record<string, unknown> = {}, sessionId: string | null = nu
     config: { engine: "cli", terminalResultCleanupGraceMs: 500, ...config },
     context: {},
     onLog: vi.fn(async () => {}),
+    onUsage,
   });
 }
 
@@ -253,6 +259,69 @@ describe("claude_local terminal result cleanup", () => {
     expect(attempts).toHaveLength(1);
     expect(attempts[0]?.[3]).toContain("--resume");
     expect(result).toMatchObject(succeeded);
+  });
+
+  it("fails a run that hangs after only an empty result, without a timeout", async () => {
+    fakeClaude([[0, init], [0, emptyResult]]);
+
+    const result = await run({ terminalResultCleanupEmptyResultWaitMs: 800 });
+
+    expect(result.errorCode).toBe("claude_empty_result_hang");
+    expect(result.errorMessage).toContain("empty result");
+    expect(result.exitCode === 0 && result.signal === null).toBe(false);
+  });
+
+  it("fails a run that exited 0 after only an empty result and needed cleanup", async () => {
+    runAdapterExecutionTargetProcess.mockImplementation(
+      async (_runId: string, _target: unknown, _command: string, args: string[]) => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: args.includes("--version") ? "2.1.284 (Claude Code)" : `${JSON.stringify(emptyResult)}\n`,
+        stderr: "",
+        terminalResultCleanup: { stopped: true, trigger: "empty_result", childRunning: false, interruptedTurn: false },
+      }),
+    );
+
+    const result = await run();
+
+    expect(result.errorCode).toBe("claude_empty_result_hang");
+    expect(result.errorMessage).toContain("empty result");
+  });
+
+  it("lets the first turn after an empty result run longer than the empty-result wait", async () => {
+    fakeClaude([[0, init], [0, emptyResult], [100, init], [1_600, work], [0, success]]);
+
+    const result = await run({ terminalResultCleanupEmptyResultWaitMs: 800 });
+
+    expect(result).toMatchObject(succeeded);
+    expect(result.summary).toBe("All done.");
+  });
+
+  it.each([
+    ["a stderr prompt after the init event", [[0, init]] as Step[], { stderr: "Please run claude login\n" }],
+    ["an assistant authentication error", [[0, init], [0, { ...work, error: "authentication_failed" }]] as Step[], {}],
+    ["a result without is_error or subtype", [[0, { type: "result", result: "Please run /login" }]] as Step[], {}],
+  ])("reports claude_auth_required for %s", async (_name, steps, options) => {
+    for (const exitCode of [1, 0]) {
+      fakeClaude(steps, { ...options, exitCode });
+
+      expect((await run()).errorCode).toBe("claude_auth_required");
+    }
+  });
+
+  it.each([
+    ["an empty result", emptyResult, false],
+    ["a real result", success, true],
+  ])("marks the usage checkpoint of %s as complete: %s", async (_name, event, complete) => {
+    fakeClaude([[0, init], [0, { ...event, total_cost_usd: 0.01 }]], { exitCode: 0 });
+    const receipts: Array<{ complete?: boolean }> = [];
+
+    await run({}, null, async (receipt) => {
+      receipts.push(receipt);
+    });
+
+    expect(receipts.at(-1)?.complete).toBe(complete);
   });
 
   it("keeps a non-zero exit without a result failed", async () => {
