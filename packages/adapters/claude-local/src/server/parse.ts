@@ -78,7 +78,9 @@ export function isClaudeEmptySuccessResult(parsed: Record<string, unknown>): boo
 /**
  * Classify one stream-json line for terminal result cleanup. Claude Code can
  * start another turn after a result, and it emits `system/init` at the start of
- * each turn. Other system events are bookkeeping.
+ * each turn. `system/background_tasks_changed` lists every live background task
+ * (each event replaces the list), so it covers a silent wait for a test run or a
+ * monitor. Other system events are bookkeeping, including the `task_*` events.
  */
 export function classifyClaudeStreamLine(
   line: string,
@@ -92,15 +94,23 @@ export function classifyClaudeStreamLine(
       return isClaudeEmptySuccessResult(event) ? "empty_result" : "terminal_result";
     case "assistant":
     case "stream_event":
-      return "activity";
+      // A subagent's output carries the tool call that started it. It can arrive
+      // between main turns, so it must not count as an open turn.
+      return asString(event.parent_tool_use_id, "") ? "side_activity" : "activity";
     case "user": {
       const content = parseObject(event.message).content;
-      return Array.isArray(content) && content.some((block) => asString(parseObject(block).type, "") === "tool_result")
-        ? "activity"
-        : null;
+      if (!Array.isArray(content) || !content.some((block) => asString(parseObject(block).type, "") === "tool_result")) {
+        return null;
+      }
+      return asString(event.parent_tool_use_id, "") ? "side_activity" : "activity";
     }
-    case "system":
-      return asString(event.subtype, "") === "init" ? "turn_start" : null;
+    case "system": {
+      const subtype = asString(event.subtype, "");
+      if (subtype === "init") return "turn_start";
+      if (subtype !== "background_tasks_changed" || !Array.isArray(event.tasks)) return null;
+      // Claude Code marks tasks that are not activity as ambient.
+      return event.tasks.some((task) => parseObject(task).ambient !== true) ? "background_busy" : "background_idle";
+    }
     default:
       return null;
   }

@@ -411,6 +411,10 @@ export async function runClaudeLogin(input: {
   });
 }
 
+function isClaudeSuccessResult(parsed: Record<string, unknown>): boolean {
+  return asString(parsed.subtype, "").trim().toLowerCase() === "success" && !asBoolean(parsed.is_error, false);
+}
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
@@ -504,13 +508,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     0,
     asNumber(config.terminalResultCleanupGraceMs, 5_000),
   );
-  // Limit from the first result, for a process that keeps working after it.
-  // Follow-up turns run tests and fixes, so the default allows several long
-  // commands. It still ends a run that has no `timeoutSec`.
+  // Limit from the first result, for a process that keeps working or waits for
+  // background work after it. A test suite or CI wait commonly takes 5 to 15
+  // minutes, so the default allows three of the longest. It also ends a run
+  // that has a task that never finishes and no `timeoutSec`.
   const configuredMaxWaitMs = asNumber(config.terminalResultCleanupMaxWaitMs, 0);
   const terminalResultCleanupMaxWaitMs = Math.max(
     terminalResultCleanupGraceMs,
-    configuredMaxWaitMs > 0 ? configuredMaxWaitMs : 30 * 60 * 1000,
+    configuredMaxWaitMs > 0 ? configuredMaxWaitMs : 45 * 60 * 1000,
   );
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
@@ -1194,8 +1199,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const claudeRefusal = isClaudeRefusalResult(parsed);
       const promptBlockedReason = parsedStream.promptBlockedReason;
       const parsedIsError = asBoolean(parsed.is_error, false);
-      const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
-      const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
+      const parsedSucceeded = isClaudeSuccessResult(parsed);
       const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
@@ -1232,13 +1236,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         !proc.errorCode &&
         cleanup?.childRunning === true &&
         !cleanup.interruptedTurn &&
+        !cleanup.backgroundWorkOutstanding &&
         (proc.signal === "SIGTERM" || proc.signal === "SIGKILL" || proc.exitCode === 143 || proc.exitCode === 137);
-      // The wait limit stopped a later turn, so the earlier success is stale.
-      const interruptedAfterSuccess = parsedSucceeded && cleanup?.interruptedTurn === true;
+      // The wait limit stopped a later turn or a task the run still waited for,
+      // so the earlier success does not describe the finished work.
+      const stoppedAtWaitLimit = !parsedSucceeded
+        ? null
+        : cleanup?.interruptedTurn
+        ? "Claude was stopped in the middle of a turn: it did not finish within the wait limit after its first result."
+        : cleanup?.backgroundWorkOutstanding
+        ? "Claude was stopped while background work was still running: it did not finish within the wait limit after its first result."
+        : null;
       const errorMessage = promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
-        : interruptedAfterSuccess
-        ? "Claude was stopped in the middle of a turn: it did not finish within the wait limit after its first result."
+        : stoppedAtWaitLimit
+        ? stoppedAtWaitLimit
         : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
         : null;
@@ -1278,9 +1290,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // first. A lost duplex control channel surfaces the typed
         // `duplex_channel_lost` code before any provider classification.
         ? proc.errorCode
-        : interruptedAfterSuccess
+        : stoppedAtWaitLimit
         ? "claude_post_result_max_wait"
-        : loginMeta.requiresLogin
+        : failed && loginMeta.requiresLogin
         ? "claude_auth_required"
         // Structured CLI signals outrank the model-not-found detector, which
         // scans the run's full stdout for a literal "model not found" phrase.
@@ -1439,9 +1451,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
 
     const initial = await runAttempt(sessionId ?? null);
+    // Our own cleanup can leave a non-zero exit on a successful attempt. Its
+    // answer can quote a session error, which must not start the work again.
+    const stoppedAfterSuccessResult =
+      initial.proc.terminalResultCleanup?.childRunning === true &&
+      initial.parsed !== null &&
+      isClaudeSuccessResult(initial.parsed);
     const sessionErrorKind =
       sessionId &&
       !initial.proc.timedOut &&
+      !stoppedAfterSuccessResult &&
       (initial.proc.exitCode ?? 0) !== 0 &&
       initial.parsed
         ? isClaudeUnknownSessionError(initial.parsed)

@@ -605,9 +605,15 @@ describe("classifyClaudeStreamLine", () => {
     expect(classify({ type: "assistant", message: { content: [{ type: "tool_use" }] } })).toBe("activity");
     expect(classify({ type: "user", message: { content: [{ type: "tool_result" }] } })).toBe("activity");
     expect(classify({ type: "stream_event", event: {} })).toBe("activity");
-    for (const subtype of ["background_tasks_changed", "task_updated", "task_notification", "hook_started", "hook_response"]) {
+    for (const subtype of ["task_started", "task_updated", "task_notification", "hook_started", "hook_response"]) {
       expect(classify({ type: "system", subtype })).toBeNull();
     }
+    const level = (tasks: unknown[]) => classify({ type: "system", subtype: "background_tasks_changed", tasks });
+    const task = { task_id: "b1", task_type: "local_bash", description: "Run tests" };
+    expect(level([task])).toBe("background_busy");
+    expect(level([])).toBe("background_idle");
+    expect(level([{ ...task, ambient: true }])).toBe("background_idle");
+    expect(classify({ type: "assistant", parent_tool_use_id: "toolu_1", message: {} })).toBe("side_activity");
     expect(classifyClaudeStreamLine("plain text", "stdout")).toBeNull();
     expect(classifyClaudeStreamLine(JSON.stringify(realResult), "stderr")).toBeNull();
   });

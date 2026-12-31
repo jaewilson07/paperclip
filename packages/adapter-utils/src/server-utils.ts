@@ -76,11 +76,18 @@ export type TerminalResultCleanupLineKind =
   // A turn ended without doing work. It restarts the grace timer only after an
   // earlier terminal result.
   | "empty_result"
-  // A new turn started. The pending kill is cancelled.
+  // A new turn started. The pending kill is cancelled, and a kill before the
+  // next result counts as an interrupted turn.
   | "turn_start"
-  // The process is working in a turn. The pending kill is cancelled, and a kill
-  // before the next result counts as an interrupted turn.
-  | "activity";
+  // The process is working in a turn. Same effect as "turn_start".
+  | "activity"
+  // Output from work beside the main turn. The grace period starts again.
+  | "side_activity"
+  // The process reports that background work is running. No kill until it
+  // reports "background_idle", or until the hard limit.
+  | "background_busy"
+  // The process reports that no background work is running.
+  | "background_idle";
 
 export interface TerminalResultCleanupOptions {
   // Latches on the first match. Ignored when `classifyLine` is set.
@@ -115,6 +122,8 @@ export interface TerminalResultCleanupEvidence {
   childRunning: boolean;
   // True when the kill stopped work that started after the last result.
   interruptedTurn: boolean;
+  // True when the kill stopped background work that the process reported.
+  backgroundWorkOutstanding: boolean;
 }
 
 interface RunningProcess {
@@ -4994,7 +5003,9 @@ export async function runChildProcess(
         let terminalCleanupTrigger: "grace" | "max_wait" = "grace";
         let terminalCleanupChildRunning = false;
         let terminalCleanupInterruptedTurn = false;
+        let terminalCleanupBackgroundWorkOutstanding = false;
         let turnActive = false;
+        let backgroundBusy = false;
         let childExited = false;
         let pendingLogWrites = 0;
         const classifyLine = opts.terminalResultCleanup?.classifyLine;
@@ -5026,6 +5037,8 @@ export async function runChildProcess(
             child.exitCode === null && child.signalCode === null;
           terminalCleanupInterruptedTurn =
             terminalCleanupChildRunning && turnActive;
+          terminalCleanupBackgroundWorkOutstanding =
+            terminalCleanupChildRunning && backgroundBusy;
           terminalCleanupSignal = "SIGTERM";
           signalRunningProcess({ child, processGroupId }, "SIGTERM");
           terminalCleanupKillTimer = setTimeout(
@@ -5057,6 +5070,14 @@ export async function runChildProcess(
           }, graceMs);
         };
 
+        // An exited child cannot finish a turn or a background task, so only the
+        // grace period applies to what is left of its process group.
+        const armTerminalGraceTimerIfIdle = () => {
+          if (!terminalResultSeen) return;
+          if (!childExited && (turnActive || backgroundBusy)) return;
+          armTerminalGraceTimer();
+        };
+
         const applyTerminalLine = (
           line: string,
           stream: "stdout" | "stderr",
@@ -5069,24 +5090,42 @@ export async function runChildProcess(
             onLogError(err, runId, "failed to inspect terminal adapter output");
             return;
           }
-          if (kind === "terminal_result") {
-            terminalResultSeen = true;
-            turnActive = false;
-            clearTerminalGraceTimer();
-            armTerminalGraceTimer();
-            const maxWaitMs = opts.terminalResultCleanup?.maxWaitMs;
-            if (maxWaitMs !== undefined && !terminalCleanupMaxWaitTimer) {
-              terminalCleanupMaxWaitTimer = setTimeout(
-                () => startTerminalCleanup("max_wait"),
-                Math.max(0, maxWaitMs),
-              );
+          switch (kind) {
+            case "terminal_result": {
+              terminalResultSeen = true;
+              turnActive = false;
+              clearTerminalGraceTimer();
+              armTerminalGraceTimerIfIdle();
+              const maxWaitMs = opts.terminalResultCleanup?.maxWaitMs;
+              if (maxWaitMs !== undefined && !terminalCleanupMaxWaitTimer) {
+                terminalCleanupMaxWaitTimer = setTimeout(
+                  () => startTerminalCleanup("max_wait"),
+                  Math.max(0, maxWaitMs),
+                );
+              }
+              return;
             }
-          } else if (kind === "empty_result") {
-            turnActive = false;
-            if (terminalResultSeen) armTerminalGraceTimer();
-          } else if (kind !== null && !childExited) {
-            if (kind === "activity") turnActive = true;
-            clearTerminalGraceTimer();
+            case "empty_result":
+              turnActive = false;
+              armTerminalGraceTimerIfIdle();
+              return;
+            case "turn_start":
+            case "activity":
+              turnActive = true;
+              if (!childExited) clearTerminalGraceTimer();
+              return;
+            case "side_activity":
+              clearTerminalGraceTimer();
+              armTerminalGraceTimerIfIdle();
+              return;
+            case "background_busy":
+              backgroundBusy = true;
+              if (!childExited) clearTerminalGraceTimer();
+              return;
+            case "background_idle":
+              backgroundBusy = false;
+              armTerminalGraceTimerIfIdle();
+              return;
           }
         };
 
@@ -5264,7 +5303,7 @@ export async function runChildProcess(
         child.on("exit", () => {
           childExited = true;
           // No more turns can follow, so only the grace period applies.
-          if (classifyLine && terminalResultSeen) armTerminalGraceTimer();
+          if (classifyLine) armTerminalGraceTimerIfIdle();
           maybeArmTerminalResultCleanup();
         });
 
@@ -5298,6 +5337,8 @@ export async function runChildProcess(
                           trigger: terminalCleanupTrigger,
                           childRunning: terminalCleanupChildRunning,
                           interruptedTurn: terminalCleanupInterruptedTurn,
+                          backgroundWorkOutstanding:
+                            terminalCleanupBackgroundWorkOutstanding,
                         }
                       : null,
                   });

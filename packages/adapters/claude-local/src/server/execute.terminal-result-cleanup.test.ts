@@ -39,6 +39,11 @@ const success = {
 const emptyResult = { ...success, num_turns: 0, result: "" };
 const failure = { ...success, subtype: "error_during_execution", is_error: true, result: "boom" };
 const work = { type: "assistant", message: { content: [{ type: "text", text: "Reading the test." }] } };
+const backgroundTasks = (...ids: string[]) => ({
+  type: "system",
+  subtype: "background_tasks_changed",
+  tasks: ids.map((id) => ({ task_id: id, task_type: "local_bash", description: "Run the tests" })),
+});
 const unauthorizedToolOutput = {
   type: "user",
   message: { content: [{ type: "tool_result", content: "HTTP 401 unauthorized" }] },
@@ -86,11 +91,11 @@ function fakeClaude(steps: Step[], options: { exitCode?: number } = {}) {
   );
 }
 
-function run(config: Record<string, unknown> = {}) {
+function run(config: Record<string, unknown> = {}, sessionId: string | null = null) {
   return execute({
     runId: `run-${Math.random()}`,
     agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
-    runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+    runtime: { sessionId, sessionParams: null, sessionDisplayId: null, taskKey: null },
     config: { engine: "cli", terminalResultCleanupGraceMs: 500, ...config },
     context: {},
     onLog: vi.fn(async () => {}),
@@ -179,6 +184,75 @@ describe("claude_local terminal result cleanup", () => {
     expect(result.exitCode === 0 && result.signal === null).toBe(false);
     expect(result.sessionId).toBe("claude-session-1");
     expect(result.resultJson?.unmanagedBackgroundTask).toMatchObject({ trigger: "max_wait" });
+  });
+
+  it("waits for silent background work and reports the follow-up turn", async () => {
+    fakeClaude([
+      [0, init],
+      [0, backgroundTasks("tests")],
+      [0, { ...success, result: "I will resume when the monitor reports." }],
+      [900, backgroundTasks()],
+      [50, init],
+      [0, work],
+      [900, { ...success, result: "Tests passed." }],
+    ]);
+
+    const result = await run();
+
+    expect(result).toMatchObject(succeeded);
+    expect(result.resultJson?.result).toBe("Tests passed.");
+  });
+
+  it("does not report plain success when background work is still outstanding at the hard cap", async () => {
+    fakeClaude([[0, init], [0, backgroundTasks("dev-server")], [0, success]]);
+
+    const result = await run({ terminalResultCleanupMaxWaitMs: 1_500 });
+
+    expect(result.errorCode).toBe("claude_post_result_max_wait");
+    expect(result.errorMessage).toContain("background work was still running");
+    expect(result.exitCode === 0 && result.signal === null).toBe(false);
+    expect(result.sessionId).toBe("claude-session-1");
+    expect(result.resultJson?.unmanagedBackgroundTask).toMatchObject({
+      stopped: true,
+      trigger: "max_wait",
+      backgroundWorkOutstanding: true,
+    });
+  });
+
+  it("does not report plain success when the hard cap stops a turn before its first output", async () => {
+    fakeClaude([[0, init], [0, success], [50, init]]);
+
+    const result = await run({ terminalResultCleanupMaxWaitMs: 1_500 });
+
+    expect(result.errorCode).toBe("claude_post_result_max_wait");
+    expect(result.exitCode === 0 && result.signal === null).toBe(false);
+  });
+
+  it("does not report claude_auth_required for a successful result that lists an error", async () => {
+    fakeClaude([[0, init], [0, { ...success, errors: ["unauthorized"] }]]);
+
+    expect(await run()).toMatchObject(succeeded);
+  });
+
+  it("does not retry a stopped successful resume whose answer quotes a session error", async () => {
+    const quoted = { ...success, result: "Fixed the handling of: session abc not found." };
+    runAdapterExecutionTargetProcess.mockImplementation(
+      async (_runId: string, _target: unknown, _command: string, args: string[]) => ({
+        exitCode: args.includes("--version") ? 0 : 143,
+        signal: null,
+        timedOut: false,
+        stdout: args.includes("--version") ? "2.1.284 (Claude Code)" : `${JSON.stringify(quoted)}\n`,
+        stderr: "",
+        terminalResultCleanup: { stopped: true, childRunning: true, interruptedTurn: false },
+      }),
+    );
+
+    const result = await run({}, "0f6b1c52-7a3e-4d8a-9f21-5c4e2b9a7d10");
+
+    const attempts = runAdapterExecutionTargetProcess.mock.calls.filter((call) => !call[3].includes("--version"));
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]?.[3]).toContain("--resume");
+    expect(result).toMatchObject(succeeded);
   });
 
   it("keeps a non-zero exit without a result failed", async () => {

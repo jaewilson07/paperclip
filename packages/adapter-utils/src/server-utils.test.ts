@@ -4418,6 +4418,9 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
           if (line === "EMPTY") return "empty_result";
           if (line === "TURN") return "turn_start";
           if (line === "WORK") return "activity";
+          if (line === "BUSY") return "background_busy";
+          if (line === "IDLE") return "background_idle";
+          if (line === "SIDE") return "side_activity";
           return null;
         },
       },
@@ -4466,7 +4469,7 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
     expect(result.stdout).toContain("LAST");
   });
 
-  it("still kills a process that hangs silently after its result", async () => {
+  it("still kills a silent process after its result when no background work is outstanding", async () => {
     const result = await runSteps([[0, "RESULT\n"]]);
 
     expect(result.timedOut).toBe(false);
@@ -4479,6 +4482,47 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
 
     expect(result.stdout).not.toContain("LAST");
     expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait", interruptedTurn: true, childRunning: true });
+  });
+
+  it("counts a turn that started but has not produced output as active", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait", interruptedTurn: true });
+  });
+
+  it("waits silently for outstanding background work and its follow-up turn", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"], [900, "IDLE\n"], [50, "TURN\nWORK\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "grace",
+      interruptedTurn: false,
+      backgroundWorkOutstanding: false,
+    });
+  });
+
+  it("applies the grace period again once the background work ends without a turn", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"], [900, "IDLE\n"], [2_000, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", backgroundWorkOutstanding: false });
+  });
+
+  it("stops a silent wait for background work at the hard cap", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "max_wait",
+      interruptedTurn: false,
+      backgroundWorkOutstanding: true,
+    });
+  });
+
+  it("does not treat output from beside the main turn as an open turn", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [100, "SIDE\n"], [2_000, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
   });
 
   it("measures the hard cap from the first result", async () => {
