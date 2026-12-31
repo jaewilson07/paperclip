@@ -4583,6 +4583,25 @@ describe("runChildProcess terminal result cleanup with a line classifier", () =>
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "uses the grace period when the child exits with background work listed and leaves a descendant",
+    async () => {
+      const startedAt = Date.now();
+      const result = await runSteps([[0, "BUSY\nRESULT\n"]], {
+        maxWaitMs: 60_000,
+        exitCode: 0,
+        preamble: [leaveDescendant],
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(result.terminalResultCleanup).toMatchObject({
+        trigger: "grace",
+        childRunning: false,
+        backgroundWorkOutstanding: false,
+      });
+    },
+  );
+
   it.skipIf(process.platform === "win32")("escalates to SIGKILL when SIGTERM is ignored", async () => {
     const result = await runSteps([[0, "RESULT\n"]], { preamble: ['process.on("SIGTERM", () => {});'] });
 
