@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   ISSUE_REWAKE_BASE_COOLDOWN_MS,
+  ISSUE_REWAKE_LOOKBACK_MS,
   ISSUE_REWAKE_MAX_COOLDOWN_MS,
   ISSUE_REWAKE_NO_PROGRESS_THRESHOLD,
+  RUN_CLOSING_COMMENT_SOURCE,
+  collectRunIdsWithIssueProgress,
   computeIssueRewakeCooldownMs,
   evaluateIssueRewakeThrottle,
   isThrottleCandidateIssueRewake,
@@ -14,11 +17,13 @@ function runSample(input: {
   id: string;
   status?: string;
   finishedSecondsAgo: number;
+  livenessState?: string | null;
 }) {
   return {
     id: input.id,
     status: input.status ?? "succeeded",
     finishedAt: new Date(NOW.getTime() - input.finishedSecondsAgo * 1000),
+    livenessState: input.livenessState ?? null,
   };
 }
 
@@ -205,5 +210,85 @@ describe("evaluateIssueRewakeThrottle", () => {
       hasNewIssueInputSinceLastRun: true,
     });
     expect(decision).toEqual({ blocked: false, noProgressStreak: 0 });
+  });
+});
+
+describe("idle run back-off", () => {
+  const MINUTE = 60;
+  const HOUR = 60 * MINUTE;
+  const DAY = 24 * HOUR;
+
+  function idleRuns(count: number, newestFinishedSecondsAgo: number, spacingSeconds = MINUTE) {
+    return Array.from({ length: count }, (_, index) =>
+      runSample({
+        id: `idle-${index}`,
+        livenessState: "blocked",
+        finishedSecondsAgo: newestFinishedSecondsAgo + index * spacingSeconds,
+      }));
+  }
+
+  /** Every run posted its closing message as a comment, as Paperclip does. */
+  function evaluateWithClosingComments(runs: ReturnType<typeof idleRuns>, hasNewIssueInputSinceLastRun = false) {
+    return evaluateIssueRewakeThrottle({
+      now: NOW,
+      recentTerminalRuns: runs,
+      runIdsWithIssueProgress: collectRunIdsWithIssueProgress(
+        runs,
+        runs.map((run) => ({ runId: run.id, action: "issue.comment_added", source: RUN_CLOSING_COMMENT_SOURCE })),
+      ),
+      hasNewIssueInputSinceLastRun,
+    });
+  }
+
+  it.each([
+    [1, 5 * MINUTE],
+    [2, 15 * MINUTE],
+    [3, HOUR],
+    [4, DAY],
+    [8, DAY],
+  ])("after %i idle run(s) waits %i seconds", (count, waitSeconds) => {
+    expect(evaluateWithClosingComments(idleRuns(count, waitSeconds - 1))).toMatchObject({
+      blocked: true,
+      cooldownMs: waitSeconds * 1000,
+    });
+    expect(evaluateWithClosingComments(idleRuns(count, waitSeconds)).blocked).toBe(false);
+  });
+
+  it("stays on the daily step when the only runs left in the lookback are a day apart", () => {
+    const runs = idleRuns(8, HOUR, DAY).filter(
+      (run) => NOW.getTime() - run.finishedAt.getTime() <= ISSUE_REWAKE_LOOKBACK_MS,
+    );
+    expect(evaluateWithClosingComments(runs)).toMatchObject({ blocked: true, cooldownMs: DAY * 1000 });
+  });
+
+  it("wakes at once for new input during the one-day wait", () => {
+    expect(evaluateWithClosingComments(idleRuns(5, MINUTE), true).blocked).toBe(false);
+  });
+
+  it("does not delay recovery when the newest run failed", () => {
+    const failed = { ...runSample({ id: "failed", status: "failed", finishedSecondsAgo: 1 }), livenessState: "failed" };
+    expect(evaluateWithClosingComments([failed, ...idleRuns(4, MINUTE)]).blocked).toBe(false);
+  });
+
+  it("restarts the schedule after a run that advanced the task", () => {
+    const advanced = runSample({ id: "advanced", livenessState: "advanced", finishedSecondsAgo: 2 * MINUTE });
+    expect(evaluateWithClosingComments([advanced, ...idleRuns(4, 3 * MINUTE)]).blocked).toBe(false);
+    expect(evaluateWithClosingComments([...idleRuns(1, MINUTE), advanced, ...idleRuns(4, 3 * MINUTE)]))
+      .toMatchObject({ blocked: true, cooldownMs: 5 * MINUTE * 1000 });
+  });
+
+  it("ignores only an idle run's closing comment when looking for progress", () => {
+    const idle = runSample({ id: "idle", livenessState: "blocked", finishedSecondsAgo: 10 });
+    const unclassified = runSample({ id: "unclassified", finishedSecondsAgo: 20 });
+    const closing = { action: "issue.comment_added", source: RUN_CLOSING_COMMENT_SOURCE };
+    expect(collectRunIdsWithIssueProgress([idle, unclassified], [
+      { runId: "idle", ...closing },
+      { runId: "unclassified", ...closing },
+      { runId: null, ...closing },
+    ])).toEqual(new Set(["unclassified"]));
+    expect(collectRunIdsWithIssueProgress([idle], [{ runId: "idle", action: "issue.comment_added", source: null }]))
+      .toEqual(new Set(["idle"]));
+    expect(collectRunIdsWithIssueProgress([idle], [{ runId: "idle", action: "issue.updated", source: null }]))
+      .toEqual(new Set(["idle"]));
   });
 });

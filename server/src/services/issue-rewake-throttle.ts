@@ -1,3 +1,5 @@
+import type { RunLivenessState } from "@paperclipai/shared";
+
 /**
  * PAP-13775: throttle no-information issue re-wakes.
  *
@@ -18,6 +20,12 @@
  * wakes deliberately stay in the normal throttle class so a cross-issue write
  * cannot smuggle human wake privileges.
  *
+ * Runs that liveness classification found did no work (for example an agent
+ * that reports it is still waiting for an answer) back off further, on
+ * ISSUE_REWAKE_IDLE_COOLDOWNS_MS. Paperclip posts every run's closing message
+ * as a comment, so for those runs that comment is neither progress nor new
+ * input; otherwise each "nothing changed" run would clear its own streak.
+ *
  * Server-side recovery retries (process-loss retries, missing-comment
  * follow-ups) insert their runs directly and never pass through this gate, so
  * crash recovery stays immediate; only repeated no-op re-invocations slow
@@ -33,8 +41,22 @@ export const ISSUE_REWAKE_BASE_COOLDOWN_MS = 120_000;
 /** Upper bound for the escalating cooldown. */
 export const ISSUE_REWAKE_MAX_COOLDOWN_MS = 30 * 60_000;
 
-/** Only runs newer than this feed the streak; older history is ignored. */
-export const ISSUE_REWAKE_LOOKBACK_MS = 6 * 60 * 60_000;
+/**
+ * Cooldown after 1, 2, 3 and then 4 or more consecutive idle runs:
+ * 5 minutes, 15 minutes, 1 hour, 1 day.
+ */
+export const ISSUE_REWAKE_IDLE_COOLDOWNS_MS: readonly number[] = [
+  5 * 60_000,
+  15 * 60_000,
+  60 * 60_000,
+  24 * 60 * 60_000,
+];
+
+/**
+ * Only runs newer than this feed the streak; older history is ignored. It must
+ * span enough daily wakes to keep a streak on the last idle step.
+ */
+export const ISSUE_REWAKE_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 
 /** How many recent terminal runs to sample when computing the streak. */
 export const ISSUE_REWAKE_RUN_SAMPLE_LIMIT = 8;
@@ -106,6 +128,41 @@ export interface IssueRewakeCandidateInput {
   declaredContinuationKind?: string | null;
 }
 
+/** `details.source` of the comment Paperclip posts from a run's closing message. */
+export const RUN_CLOSING_COMMENT_SOURCE = "run_presentation_resolver";
+
+/** Liveness states of a succeeded run that did no work on its task. */
+const IDLE_RUN_LIVENESS_STATES: ReadonlySet<string> = new Set<RunLivenessState>([
+  "blocked",
+  "empty_response",
+  "plan_only",
+  "needs_followup",
+]);
+
+/** An unclassified run is not idle, so missing data never delays a wake. */
+export function isIdleIssueRun(run: Pick<RecentIssueRunSample, "status" | "livenessState">): boolean {
+  return run.status === "succeeded" && Boolean(run.livenessState && IDLE_RUN_LIVENESS_STATES.has(run.livenessState));
+}
+
+/**
+ * The runs whose activity counts as issue progress. An idle run's own closing
+ * comment does not; anything else it changed on the issue does.
+ */
+export function collectRunIdsWithIssueProgress(
+  runs: RecentIssueRunSample[],
+  activity: Array<{ runId: string | null; action: string; source: string | null }>,
+): Set<string> {
+  const idleRunIds = new Set(runs.filter(isIdleIssueRun).map((run) => run.id));
+  const progressed = new Set<string>();
+  for (const row of activity) {
+    if (!row.runId) continue;
+    const closingComment = row.action === "issue.comment_added" && row.source === RUN_CLOSING_COMMENT_SOURCE;
+    if (closingComment && idleRunIds.has(row.runId)) continue;
+    progressed.add(row.runId);
+  }
+  return progressed;
+}
+
 export const NATIVE_STATUS_COMMITTER_ACTOR_ID = "native-status-committer";
 
 /**
@@ -127,6 +184,7 @@ export interface RecentIssueRunSample {
   id: string;
   status: string;
   finishedAt: Date | null;
+  livenessState?: string | null;
 }
 
 export interface IssueRewakeThrottleInput {
@@ -156,28 +214,37 @@ export function computeIssueRewakeCooldownMs(noProgressStreak: number): number {
   return Math.min(ISSUE_REWAKE_BASE_COOLDOWN_MS * factor, ISSUE_REWAKE_MAX_COOLDOWN_MS);
 }
 
+/** Cooldown for a streak of idle runs; 0 when the newest run was not idle. */
+export function computeIdleIssueRewakeCooldownMs(idleStreak: number): number {
+  if (idleStreak < 1) return 0;
+  return ISSUE_REWAKE_IDLE_COOLDOWNS_MS[Math.min(idleStreak, ISSUE_REWAKE_IDLE_COOLDOWNS_MS.length) - 1]!;
+}
+
 export function evaluateIssueRewakeThrottle(input: IssueRewakeThrottleInput): IssueRewakeThrottleDecision {
   const runs = input.recentTerminalRuns;
   if (runs.length === 0) return { blocked: false, noProgressStreak: 0 };
   if (input.hasNewIssueInputSinceLastRun) return { blocked: false, noProgressStreak: 0 };
 
   let noProgressStreak = 0;
+  let idleStreak = 0;
   for (const run of runs) {
     // A failed/cancelled/interrupted run breaks the streak: its follow-up is
     // recovery, not a redundant re-poll, and must not be delayed.
     if (run.status !== "succeeded" || !run.finishedAt) break;
     if (input.runIdsWithIssueProgress.has(run.id)) break;
+    if (idleStreak === noProgressStreak && isIdleIssueRun(run)) idleStreak += 1;
     noProgressStreak += 1;
   }
 
-  if (noProgressStreak < ISSUE_REWAKE_NO_PROGRESS_THRESHOLD) {
-    return { blocked: false, noProgressStreak };
-  }
+  const cooldownMs = Math.max(
+    noProgressStreak < ISSUE_REWAKE_NO_PROGRESS_THRESHOLD ? 0 : computeIssueRewakeCooldownMs(noProgressStreak),
+    computeIdleIssueRewakeCooldownMs(idleStreak),
+  );
+  if (cooldownMs === 0) return { blocked: false, noProgressStreak };
 
   const lastRunFinishedAt = runs[0]?.finishedAt;
   if (!lastRunFinishedAt) return { blocked: false, noProgressStreak };
 
-  const cooldownMs = computeIssueRewakeCooldownMs(noProgressStreak);
   const nextAllowedAt = new Date(lastRunFinishedAt.getTime() + cooldownMs);
   if (input.now.getTime() < nextAllowedAt.getTime()) {
     return { blocked: true, noProgressStreak, cooldownMs, lastRunFinishedAt, nextAllowedAt };

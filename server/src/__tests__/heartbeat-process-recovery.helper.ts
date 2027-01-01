@@ -15937,6 +15937,41 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
+  it("backs off repeat wakes after idle runs whose closing message was posted as a comment", async () => {
+    const { companyId, agentId, runId, issueId } = await seedStrandedIssueFixture({
+      status: "in_progress", runStatus: "succeeded", livenessState: "blocked",
+    });
+    const finishRunAgo = async (ms: number) => {
+      const finishedAt = new Date(Date.now() - ms);
+      await db.update(heartbeatRuns).set({ finishedAt }).where(eq(heartbeatRuns.id, runId));
+      await db.update(activityLog).set({ createdAt: new Date(finishedAt.getTime() + 200) }).where(eq(activityLog.runId, runId));
+    };
+    await db.insert(activityLog).values({
+      companyId, actorType: "agent", actorId: agentId, agentId, runId, action: "issue.comment_added",
+      entityType: "issue", entityId: issueId, details: { source: "run_presentation_resolver" },
+    });
+    await finishRunAgo(60_000);
+    const heartbeat = heartbeatService(db);
+    const wake = () => heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed" },
+      requestedByActorType: "system",
+    });
+    const throttled = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_rewake_throttled")));
+
+    expect(await wake()).toBeNull();
+    expect((await throttled())[0]?.payload).toMatchObject({ heartbeatSkip: { cooldownMs: 5 * 60_000 } });
+
+    // A person's comment is new input, so the same wake goes through at once.
+    await db.insert(activityLog).values({
+      companyId, actorType: "user", actorId: "responsible-user", action: "issue.comment_added",
+      entityType: "issue", entityId: issueId, details: {},
+    });
+    expect(await wake()).not.toBeNull();
+    expect(await throttled()).toHaveLength(1);
+  });
+
   it("delays a no-progress native continuation until the rewake cooldown instead of dropping it", async () => {
     const fixture = await seedNativePassiveBoardResponse("same_agent", { assignmentWake: true });
     const finishedAt = new Date(Date.now() - 30_000);
