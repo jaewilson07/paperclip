@@ -25,6 +25,7 @@ import type { RunLivenessState } from "@paperclipai/shared";
  * ISSUE_REWAKE_IDLE_COOLDOWNS_MS. Paperclip posts every run's closing message
  * as a comment, so for those runs that comment is neither progress nor new
  * input; otherwise each "nothing changed" run would clear its own streak.
+ * That longer back-off is only for automated wakes: see usesIdleRunBackoff.
  *
  * Server-side recovery retries (process-loss retries, missing-comment
  * follow-ups) insert their runs directly and never pass through this gate, so
@@ -178,6 +179,17 @@ export function isThrottleCandidateIssueRewake(input: IssueRewakeCandidateInput)
   if (input.reason === null) return true;
   if (input.reason === "issue_status_changed" && input.declaredContinuationKind) return true;
   return THROTTLED_ISSUE_REWAKE_REASONS.has(input.reason);
+}
+
+/**
+ * Whether idle runs hold this wake back on the longer idle schedule. A person's
+ * on-demand wake and a wake that carries a comment may bring an answer, so they
+ * keep only the normal throttle.
+ */
+export function usesIdleRunBackoff(
+  input: Pick<IssueRewakeCandidateInput, "wakeCommentId" | "requestedByActorType">,
+): boolean {
+  return !input.wakeCommentId && input.requestedByActorType !== "user";
 }
 
 export interface RecentIssueRunSample {

@@ -245,8 +245,9 @@ two consecutive successful runs with no issue-visible progress, the wake waits
 for the escalating cooldown. Runs classified as idle (`blocked`, `plan_only`,
 `empty_response` or `needs_followup`, with no issue change beyond the closing
 message Paperclip posts for them) wait 5 minutes after the first, then
-15 minutes, 1 hour and 1 day. New input still wakes the agent at once. The
-native status dispatcher keeps the intent
+15 minutes, 1 hour and 1 day. New input still wakes the agent at once. A
+person's on-demand wake and a wake that carries a comment do not use these
+longer waits. The native status dispatcher keeps the intent
 queued and dispatches it again at the cooldown deadline; it is never dropped.
 The native status committer's own `issue.updated` record does not count as
 progress or new input. The "Waiting for a reply" execution label shows only

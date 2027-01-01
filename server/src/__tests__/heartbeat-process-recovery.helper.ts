@@ -15972,6 +15972,93 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(await throttled()).toHaveLength(1);
   });
 
+  async function seedIdleRunStreak(idleRuns: number, options: { closingComment?: boolean } = {}) {
+    const fixture = await seedStrandedIssueFixture({
+      status: "in_progress", runStatus: "succeeded", livenessState: "blocked",
+      retryReason: "issue_continuation_needed", runSource: "issue.productive_terminal_continuation_recovery",
+    });
+    const { companyId, agentId, runId, issueId } = fixture;
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId }).where(eq(heartbeatRuns.id, runId));
+    const earlierRunIds = Array.from({ length: idleRuns - 1 }, () => randomUUID());
+    for (const id of earlierRunIds) {
+      await db.insert(heartbeatRuns).values({
+        id, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "succeeded",
+        contextSnapshot: { issueId, taskId: issueId }, livenessState: "blocked",
+      });
+    }
+    if (options.closingComment !== false) {
+      await db.insert(activityLog).values([runId, ...earlierRunIds].map((id) => ({
+        companyId, actorType: "agent" as const, actorId: agentId, agentId, runId: id, action: "issue.comment_added",
+        entityType: "issue", entityId: issueId, details: { source: "run_presentation_resolver" },
+      })));
+      await db.insert(issueComments).values({
+        companyId, issueId, authorAgentId: agentId, body: "Still waiting for the answer. Nothing changed.",
+      });
+    }
+    // Moves the whole streak so that the newest run finished `ms` ago.
+    const finishNewestRunAgo = async (ms: number) => {
+      const now = Date.now();
+      for (const [index, id] of [runId, ...earlierRunIds].entries()) {
+        const finishedAt = new Date(now - ms - index * 60 * 60_000);
+        await db.update(heartbeatRuns).set({
+          createdAt: new Date(finishedAt.getTime() - 60_000), startedAt: new Date(finishedAt.getTime() - 60_000), finishedAt,
+        }).where(eq(heartbeatRuns.id, id));
+        await db.update(activityLog).set({ createdAt: new Date(finishedAt.getTime() + 200) }).where(eq(activityLog.runId, id));
+      }
+      const commentedAt = new Date(now - ms + 200);
+      await db.update(issueComments).set({ createdAt: commentedAt, updatedAt: commentedAt }).where(eq(issueComments.issueId, issueId));
+    };
+    return { ...fixture, finishNewestRunAgo };
+  }
+
+  it.each([null, "issue_assigned"])("starts a board user's on-demand wake (reason %s) right after an idle run", async (reason) => {
+    const { agentId, issueId, finishNewestRunAgo } = await seedIdleRunStreak(1);
+    await finishNewestRunAgo(60_000);
+    expect(await heartbeatService(db).wakeup(agentId, {
+      source: "on_demand", triggerDetail: "manual", reason, payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId }, requestedByActorType: "user", requestedByActorId: "responsible-user",
+    })).not.toBeNull();
+  });
+
+  it("starts a wake for another agent's comment right after an idle run", async () => {
+    const { companyId, agentId, issueId, finishNewestRunAgo } = await seedIdleRunStreak(1);
+    await finishNewestRunAgo(60_000);
+    const managerId = randomUUID();
+    await db.insert(agents).values(recoveryAgentRow(managerId, companyId, "Manager", "manager", "idle"));
+    const [comment] = await db.insert(issueComments).values({
+      companyId, issueId, authorAgentId: managerId, body: "Use option B.",
+    }).returning();
+    await db.insert(activityLog).values({
+      companyId, actorType: "agent", actorId: managerId, agentId: managerId, action: "issue.comment_added",
+      entityType: "issue", entityId: issueId, details: { commentId: comment!.id },
+    });
+    expect(await heartbeatService(db).wakeup(agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId, commentId: comment!.id },
+      contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented" },
+      requestedByActorType: "agent", requestedByActorId: managerId,
+    })).not.toBeNull();
+  });
+
+  it.each([
+    [3, 20, 0], [3, 31, 0], [3, 61, 1],
+    [4, 61, 0], [4, 24 * 60 + 1, 1],
+  ])("keeps a task with %i idle runs in progress %i minutes later and requeues it %i times", async (idleRuns, minutes, requeued) => {
+    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(idleRuns);
+    await finishNewestRunAgo(minutes * 60_000);
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect({ escalated: result.escalated, requeued: result.continuationRequeued }).toEqual({ escalated: 0, requeued });
+    expect((await selectRecoveryIssueById(issueId))?.status).toBe("in_progress");
+  });
+
+  it("still escalates a repeated idle run that left no comment", async () => {
+    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(1, { closingComment: false });
+    await finishNewestRunAgo(31 * 60_000);
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(1);
+    expect((await selectRecoveryIssueById(issueId))?.status).toBe("blocked");
+  });
+
   it("delays a no-progress native continuation until the rewake cooldown instead of dropping it", async () => {
     const fixture = await seedNativePassiveBoardResponse("same_agent", { assignmentWake: true });
     const finishedAt = new Date(Date.now() - 30_000);

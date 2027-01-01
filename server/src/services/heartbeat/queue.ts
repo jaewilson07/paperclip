@@ -171,6 +171,7 @@ import {
   evaluateIssueRewakeThrottle,
   isIdleIssueRun,
   isThrottleCandidateIssueRewake,
+  usesIdleRunBackoff,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -5057,7 +5058,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) {
             const throttleNow = new Date();
             const notNativeStatusCommitterActivity = sql`not (${activityLog.actorType} = 'system' and ${activityLog.actorId} = ${NATIVE_STATUS_COMMITTER_ACTOR_ID})`;
-            const recentTerminalRuns = await tx
+            const idleBackoff = usesIdleRunBackoff({
+              wakeCommentId: wakeCommentId ?? null,
+              requestedByActorType: opts.requestedByActorType ?? null,
+            });
+            const sampledRuns = await tx
               .select({
                 id: heartbeatRuns.id,
                 status: heartbeatRuns.status,
@@ -5079,6 +5084,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )
               .orderBy(desc(heartbeatRuns.finishedAt))
               .limit(ISSUE_REWAKE_RUN_SAMPLE_LIMIT);
+            // Without a liveness state no run counts as idle.
+            const recentTerminalRuns = idleBackoff
+              ? sampledRuns
+              : sampledRuns.map((run) => ({ ...run, livenessState: null }));
 
             if (recentTerminalRuns.length > 0) {
               const sampleRunIds = recentTerminalRuns.map(

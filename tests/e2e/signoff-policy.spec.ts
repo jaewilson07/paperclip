@@ -64,7 +64,7 @@ async function createAgentRequest(token: string): Promise<APIRequestContext> {
 // itself to the test's own remaining time, minus a reserve left for the
 // assertions that still have to run after the call returns. A stuck wait
 // then throws a named error, not a generic Playwright timeout.
-// The server's rewake cooldown (two minutes, or five after an idle run; see
+// The server's rewake cooldown (ISSUE_REWAKE_BASE_COOLDOWN_MS, 120_000 ms in
 // server/src/services/issue-rewake-throttle.ts) can outlast one test's life.
 // When that happens, this helper still fails fast and states the reason.
 const WAKEUP_WAIT_TOTAL_MS = 45_000;

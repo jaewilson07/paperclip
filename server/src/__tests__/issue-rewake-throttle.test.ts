@@ -9,6 +9,7 @@ import {
   computeIssueRewakeCooldownMs,
   evaluateIssueRewakeThrottle,
   isThrottleCandidateIssueRewake,
+  usesIdleRunBackoff,
 } from "../services/issue-rewake-throttle.ts";
 
 const NOW = new Date("2026-07-12T18:14:00.000Z");
@@ -290,5 +291,17 @@ describe("idle run back-off", () => {
       .toEqual(new Set(["idle"]));
     expect(collectRunIdsWithIssueProgress([idle], [{ runId: "idle", action: "issue.updated", source: null }]))
       .toEqual(new Set(["idle"]));
+  });
+});
+
+describe("usesIdleRunBackoff", () => {
+  it.each([
+    ["system", null, true],
+    ["agent", null, true],
+    [null, null, true],
+    ["user", null, false],
+    ["agent", "comment-1", false],
+  ] as const)("requested by %s with comment %s: %s", (requestedByActorType, wakeCommentId, expected) => {
+    expect(usesIdleRunBackoff({ requestedByActorType, wakeCommentId })).toBe(expected);
   });
 });
