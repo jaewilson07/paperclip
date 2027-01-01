@@ -3,7 +3,7 @@ import type { AdapterUsageCheckpoint } from "./types.js";
 /** Project accounting protocol fields before retaining a stream snapshot.
  * Content-bearing strings are never retained in the accounting buffer. */
 const fields = new Set([
-  "type", "subtype", "role", "id", "session_id", "sessionID", "thread_id", "model", "modelID", "providerID",
+  "type", "subtype", "num_turns", "is_error", "role", "id", "session_id", "sessionID", "thread_id", "model", "modelID", "providerID",
   "usage", "usageMetadata", "modelUsage", "message", "part", "info", "stats", "tokens", "cost", "total",
   "input", "output", "cache", "read", "write", "input_tokens", "output_tokens", "cached_input_tokens",
   "cache_read_input_tokens", "cache_creation_input_tokens", "inputTokens", "outputTokens", "cacheReadInputTokens",

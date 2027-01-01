@@ -4382,3 +4382,293 @@ describe("wake continuation comment ownership", () => {
     expect(legacy).toContain(`"objective":"${objective}"`);
   });
 });
+
+// Single real child, no descendants and no POSIX signal assumptions, so these
+// run on every platform.
+describe("runChildProcess terminal result cleanup with a line classifier", () => {
+  type Step = [delayMs: number, text: string];
+
+  // Writes each step after its delay, then stays alive unless `exitCode` is set.
+  function runSteps(
+    steps: Step[],
+    options: {
+      graceMs?: number;
+      maxWaitMs?: number;
+      emptyResultWaitMs?: number;
+      exitCode?: number;
+      timeoutSec?: number;
+      graceSec?: number;
+      // Script lines that run before the first step.
+      preamble?: string[];
+      onLog?: () => Promise<void>;
+      onLine?: (line: string) => void;
+    } = {},
+  ) {
+    const script = [
+      ...(options.preamble ?? []),
+      `const steps = ${JSON.stringify(steps)};`,
+      "(async () => {",
+      "  for (const [delay, text] of steps) {",
+      "    await new Promise((r) => setTimeout(r, delay));",
+      "    process.stdout.write(text);",
+      "  }",
+      options.exitCode === undefined ? "  setInterval(() => {}, 1000);" : `  process.exitCode = ${options.exitCode};`,
+      "})();",
+    ].join("\n");
+    return runChildProcess(randomUUID(), process.execPath, ["-e", script], {
+      cwd: process.cwd(),
+      env: {},
+      timeoutSec: options.timeoutSec ?? 0,
+      graceSec: options.graceSec ?? 1,
+      onLog: options.onLog ?? (async () => {}),
+      terminalResultCleanup: {
+        graceMs: options.graceMs ?? 400,
+        maxWaitMs: options.maxWaitMs ?? 20_000,
+        emptyResultWaitMs: options.emptyResultWaitMs,
+        classifyLine: (line, stream) => {
+          if (stream !== "stdout") return null;
+          options.onLine?.(line);
+          if (line === "RESULT") return "terminal_result";
+          if (line === "EMPTY") return "empty_result";
+          if (line === "TURN") return "turn_start";
+          if (line === "WORK") return "activity";
+          if (line === "BUSY") return "background_busy";
+          if (line === "IDLE") return "background_idle";
+          if (line === "SIDE") return "side_activity";
+          return null;
+        },
+      },
+    });
+  }
+
+  it("cancels the pending kill on activity and re-arms on the next result", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WORK\n"], [900, "DONE-WORK\n"], [0, "RESULT\n"]]);
+
+    expect(result.stdout).toContain("DONE-WORK");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false, childRunning: true });
+  });
+
+  it("cancels the pending kill when a new turn starts", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"], [900, "WORK\n"], [0, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("sees an event that is split across chunks", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WO"], [50, "RK\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("is not held open by bookkeeping lines", async () => {
+    const noise: Step[] = Array.from({ length: 40 }, () => [100, "noise\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...noise, [0, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  it("re-arms when a turn without work ends after an earlier result", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"], [50, "EMPTY\n"], [2_000, "LAST\n"]], {
+      maxWaitMs: 20_000,
+    });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  it("does not arm on a turn without work before any result", async () => {
+    const result = await runSteps([[0, "EMPTY\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("still kills a silent process after its result when no background work is outstanding", async () => {
+    const result = await runSteps([[0, "RESULT\n"]]);
+
+    expect(result.timedOut).toBe(false);
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false, childRunning: true });
+  });
+
+  it("stops a process that stays active at the hard cap", async () => {
+    const work: Step[] = Array.from({ length: 80 }, () => [100, "WORK\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...work, [0, "LAST\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait", interruptedTurn: true, childRunning: true });
+  });
+
+  it("counts a turn that started but has not produced output as active", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "TURN\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait", interruptedTurn: true });
+  });
+
+  it("waits silently for outstanding background work and its follow-up turn", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"], [900, "IDLE\n"], [50, "TURN\nWORK\n"], [900, "LAST\nRESULT\n"]]);
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "grace",
+      interruptedTurn: false,
+      backgroundWorkOutstanding: false,
+    });
+  });
+
+  it("applies the grace period again once the background work ends without a turn", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"], [900, "IDLE\n"], [2_000, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", backgroundWorkOutstanding: false });
+  });
+
+  it("stops a silent wait for background work at the hard cap", async () => {
+    const result = await runSteps([[0, "BUSY\nRESULT\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "max_wait",
+      interruptedTurn: false,
+      backgroundWorkOutstanding: true,
+    });
+  });
+
+  it("does not treat output from beside the main turn as an open turn", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [100, "SIDE\n"], [2_000, "LAST\n"]]);
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", interruptedTurn: false });
+  });
+
+  // A descendant in the same process group that keeps stdout open.
+  const leaveDescendant =
+    'require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" }).unref();';
+
+  it("stops a process that hangs after only an empty result, with timeoutSec 0", async () => {
+    const result = await runSteps([[0, "TURN\nEMPTY\n"]], { emptyResultWaitMs: 800 });
+
+    expect(result.terminalResultCleanup).toMatchObject({
+      trigger: "empty_result",
+      terminalResultSeen: false,
+      childRunning: true,
+    });
+  });
+
+  it.each(["TURN", "WORK"])("cancels the empty-result wait on %s, also for a longer first turn", async (token) => {
+    const result = await runSteps([[0, "EMPTY\n"], [100, `${token}\n`], [1_600, "LAST\nRESULT\n"]], {
+      emptyResultWaitMs: 800,
+    });
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace", terminalResultSeen: true });
+  });
+
+  it("does not let background or side output cancel the empty-result wait", async () => {
+    const result = await runSteps([[0, "EMPTY\n"], [50, "BUSY\nSIDE\n"]], { emptyResultWaitMs: 800 });
+
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "empty_result" });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "uses the grace period when the child exits after an empty result and leaves a descendant",
+    async () => {
+      const startedAt = Date.now();
+      const result = await runSteps([[0, "TURN\nEMPTY\nTURN\n"]], {
+        emptyResultWaitMs: 60_000,
+        exitCode: 0,
+        preamble: [leaveDescendant],
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(result.terminalResultCleanup).toMatchObject({ trigger: "empty_result", childRunning: false });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "uses the grace period when the child exits with background work listed and leaves a descendant",
+    async () => {
+      const startedAt = Date.now();
+      const result = await runSteps([[0, "BUSY\nRESULT\n"]], {
+        maxWaitMs: 60_000,
+        exitCode: 0,
+        preamble: [leaveDescendant],
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(result.terminalResultCleanup).toMatchObject({
+        trigger: "grace",
+        childRunning: false,
+        backgroundWorkOutstanding: false,
+      });
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("escalates to SIGKILL when SIGTERM is ignored", async () => {
+    const result = await runSteps([[0, "RESULT\n"]], { preamble: ['process.on("SIGTERM", () => {});'] });
+
+    expect(result.signal).toBe("SIGKILL");
+    expect(result.terminalResultCleanup).toMatchObject({ forceKilled: true, signal: "SIGKILL" });
+  });
+
+  it.skipIf(process.platform === "win32")("does not overflow the SIGKILL delay", async () => {
+    const result = await runSteps([[0, "RESULT\n"]], {
+      graceSec: 3_000_000,
+      preamble: [
+        'process.on("SIGTERM", () => setTimeout(() => { process.stdout.write("BYE\\n"); process.exit(0); }, 500));',
+      ],
+    });
+
+    expect(result.stdout).toContain("BYE");
+    expect(result.terminalResultCleanup).toMatchObject({ forceKilled: false });
+  });
+
+  it.each([
+    ["graceMs", "RESULT\n", { graceMs: 2 ** 31 }],
+    ["maxWaitMs", "BUSY\nRESULT\n", { maxWaitMs: 2 ** 31 }],
+    ["emptyResultWaitMs", "EMPTY\n", { emptyResultWaitMs: 2 ** 31 }],
+    ["timeoutSec", "TURN\n", { timeoutSec: 3_000_000 }],
+  ])("does not overflow the %s timer", async (_name, first, options) => {
+    const result = await runSteps([[0, first], [800, "LAST\n"]], { ...options, exitCode: 0 });
+
+    expect(result.stdout).toContain("LAST");
+    expect(result.timedOut).toBe(false);
+    expect(result.terminalResultCleanup).toBeNull();
+  });
+
+  it("does not stop the process while a log write holds back newer output", async () => {
+    let calls = 0;
+    const result = await runSteps([[0, "RESULT\n"], [100, "TURN\n"], [1_500, "LAST\nRESULT\n"]], {
+      onLog: async () => {
+        calls += 1;
+        if (calls === 1) await new Promise((resolve) => setTimeout(resolve, 1_200));
+      },
+    });
+
+    expect(result.stdout).toContain("LAST");
+  });
+
+  it("skips a line that is larger than the capture limit and reads the next one", async () => {
+    const lengths: number[] = [];
+    const result = await runSteps([], {
+      onLine: (line) => lengths.push(line.length),
+      preamble: ['process.stdout.write("x".repeat(5 * 1024 * 1024) + "\\nRESULT\\n");'],
+    });
+
+    expect(lengths).toEqual(["RESULT".length]);
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "grace" });
+  });
+
+  it("measures the hard cap from the first result", async () => {
+    const turns: Step[] = Array.from({ length: 80 }, () => [100, "WORK\nRESULT\nWORK\n"]);
+    const result = await runSteps([[0, "RESULT\n"], ...turns, [0, "LAST\n"]], { maxWaitMs: 1_500 });
+
+    expect(result.stdout).not.toContain("LAST");
+    expect(result.terminalResultCleanup).toMatchObject({ trigger: "max_wait" });
+  });
+
+  it("reports a timeout as a timeout while a turn is active", async () => {
+    const result = await runSteps([[0, "RESULT\n"], [50, "WORK\n"]], { timeoutSec: 2 });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.terminalResultCleanup).toBeNull();
+  });
+});
