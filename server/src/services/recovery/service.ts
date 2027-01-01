@@ -48,7 +48,7 @@ import {
 } from "./legacy-continuation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
-import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
+import { isIdleIssueRun, NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
 import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
 import {
   and,
@@ -2169,9 +2169,8 @@ export function recoveryService(
     companyId: string,
     issueId: string,
     assigneeAgentId: string,
-    windowMs: number,
+    since: Date,
   ) {
-    const since = new Date(Date.now() - windowMs);
     const [comment, attachment] = await Promise.all([
       db
         .select({ id: issueComments.id })
@@ -6034,11 +6033,16 @@ export function recoveryService(
           // (comment or attachment) within the exemption window. Falling
           // through here lets the normal continuation-retry path enqueue the
           // next wake, which is the correct behaviour for batch workflows.
+          // An idle run that reported back is waiting, not stranded. The rewake
+          // throttle spaces its next wake by up to a day, so its report counts
+          // for as long as it is the latest run.
+          const windowStart = new Date(Date.now() - STRANDED_RECENT_PROGRESS_EXEMPTION_MS);
+          const runBeganAt = successfulRun.startedAt ?? successfulRun.createdAt;
           const exempted = await hasRecentVisibleProgress(
             issue.companyId,
             issue.id,
             agentId,
-            STRANDED_RECENT_PROGRESS_EXEMPTION_MS,
+            isIdleIssueRun(successfulRun) && runBeganAt < windowStart ? runBeganAt : windowStart,
           );
           if (!exempted) {
             const updated = await escalateStrandedAssignedIssue({

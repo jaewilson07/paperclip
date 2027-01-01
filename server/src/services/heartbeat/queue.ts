@@ -166,8 +166,12 @@ import {
   ISSUE_PROGRESS_ACTIVITY_ACTIONS,
   ISSUE_REWAKE_LOOKBACK_MS,
   ISSUE_REWAKE_RUN_SAMPLE_LIMIT,
+  RUN_CLOSING_COMMENT_SOURCE,
+  collectRunIdsWithIssueProgress,
   evaluateIssueRewakeThrottle,
+  isIdleIssueRun,
   isThrottleCandidateIssueRewake,
+  usesIdleRunBackoff,
   NATIVE_STATUS_COMMITTER_ACTOR_ID,
 } from "../issue-rewake-throttle.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
@@ -5054,11 +5058,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ) {
             const throttleNow = new Date();
             const notNativeStatusCommitterActivity = sql`not (${activityLog.actorType} = 'system' and ${activityLog.actorId} = ${NATIVE_STATUS_COMMITTER_ACTOR_ID})`;
-            const recentTerminalRuns = await tx
+            const idleBackoff = usesIdleRunBackoff({
+              wakeCommentId: wakeCommentId ?? null,
+              requestedByActorType: opts.requestedByActorType ?? null,
+            });
+            const sampledRuns = await tx
               .select({
                 id: heartbeatRuns.id,
                 status: heartbeatRuns.status,
                 finishedAt: heartbeatRuns.finishedAt,
+                livenessState: heartbeatRuns.livenessState,
               })
               .from(heartbeatRuns)
               .where(
@@ -5075,13 +5084,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )
               .orderBy(desc(heartbeatRuns.finishedAt))
               .limit(ISSUE_REWAKE_RUN_SAMPLE_LIMIT);
+            // Without a liveness state no run counts as idle.
+            const recentTerminalRuns = idleBackoff
+              ? sampledRuns
+              : sampledRuns.map((run) => ({ ...run, livenessState: null }));
 
             if (recentTerminalRuns.length > 0) {
               const sampleRunIds = recentTerminalRuns.map(
                 (sampleRun) => sampleRun.id,
               );
               const progressRows = await tx
-                .select({ runId: activityLog.runId })
+                .select({
+                  runId: activityLog.runId,
+                  action: activityLog.action,
+                  source: sql<string | null>`${activityLog.details}->>'source'`,
+                })
                 .from(activityLog)
                 .where(
                   and(
@@ -5098,6 +5115,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 );
               const lastRunFinishedAt =
                 recentTerminalRuns[0]?.finishedAt ?? null;
+              // Paperclip posts a run's closing message just after the run
+              // finishes, so an idle run's own comment is not new input.
+              const idleClosingCommentRunId = isIdleIssueRun(recentTerminalRuns[0]!)
+                ? recentTerminalRuns[0]!.id
+                : null;
               const newInputRows = lastRunFinishedAt
                 ? await tx
                     .select({ id: activityLog.id })
@@ -5114,6 +5136,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                           activityLog.action,
                           ISSUE_NEW_INPUT_ACTIVITY_ACTIONS,
                         ),
+                        idleClosingCommentRunId
+                          ? sql`not (${activityLog.action} = 'issue.comment_added'
+                              and coalesce(${activityLog.details}->>'source', '') = ${RUN_CLOSING_COMMENT_SOURCE}
+                              and ${activityLog.runId} is not distinct from ${idleClosingCommentRunId}::uuid)`
+                          : undefined,
                         wakeCommentId && opts.requestedByActorType === "agent"
                           ? ne(activityLog.actorType, "agent")
                           : undefined,
@@ -5125,11 +5152,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const throttleDecision = evaluateIssueRewakeThrottle({
                 now: throttleNow,
                 recentTerminalRuns,
-                runIdsWithIssueProgress: new Set(
-                  progressRows
-                    .map((row) => row.runId)
-                    .filter((runId): runId is string => Boolean(runId)),
-                ),
+                runIdsWithIssueProgress: collectRunIdsWithIssueProgress(recentTerminalRuns, progressRows),
                 // For an agent comment wake, the query excludes agent-authored
                 // activity while preserving genuinely new user/system input.
                 // Presentation/author metadata therefore cannot smuggle human

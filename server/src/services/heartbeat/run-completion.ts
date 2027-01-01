@@ -1,5 +1,6 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { RUN_CLOSING_COMMENT_SOURCE } from "../issue-rewake-throttle.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
@@ -1012,7 +1013,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               identifier: issueRef?.identifier ?? null,
               issueTitle: issueRef?.title ?? null,
               authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
+              source: RUN_CLOSING_COMMENT_SOURCE,
               presentationSource: presentationDecision.chosenSource,
             },
           }));
