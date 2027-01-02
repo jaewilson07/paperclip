@@ -16181,9 +16181,10 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(await throttled()).toHaveLength(1);
   });
 
-  async function seedIdleRunStreak(idleRuns: number, options: { closingComment?: boolean } = {}) {
+  async function seedIdleRunStreak(idleRuns: number, options: { closingComment?: boolean; livenessState?: "blocked" | "needs_followup" } = {}) {
+    const livenessState = options.livenessState ?? "blocked";
     const fixture = await seedStrandedIssueFixture({
-      status: "in_progress", runStatus: "succeeded", livenessState: "blocked",
+      status: "in_progress", runStatus: "succeeded", livenessState,
       retryReason: "issue_continuation_needed", runSource: "issue.productive_terminal_continuation_recovery",
     });
     const { companyId, agentId, runId, issueId } = fixture;
@@ -16192,7 +16193,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     for (const id of earlierRunIds) {
       await db.insert(heartbeatRuns).values({
         id, companyId, agentId, invocationSource: "automation", triggerDetail: "system", status: "succeeded",
-        contextSnapshot: { issueId, taskId: issueId }, livenessState: "blocked",
+        contextSnapshot: { issueId, taskId: issueId }, livenessState,
       });
     }
     if (options.closingComment !== false) {
@@ -16249,11 +16250,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     })).not.toBeNull();
   });
 
+  // The sweep leaves native "blocked" runs alone, so these use the idle state it continues.
   it.each([
     [3, 20, 0], [3, 31, 0], [3, 61, 1],
     [4, 61, 0], [4, 24 * 60 + 1, 1],
   ])("keeps a task with %i idle runs in progress %i minutes later and requeues it %i times", async (idleRuns, minutes, requeued) => {
-    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(idleRuns);
+    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(idleRuns, { livenessState: "needs_followup" });
     await finishNewestRunAgo(minutes * 60_000);
     const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
     expect({ escalated: result.escalated, requeued: result.continuationRequeued }).toEqual({ escalated: 0, requeued });
@@ -16261,7 +16263,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   });
 
   it("still escalates a repeated idle run that left no comment", async () => {
-    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(1, { closingComment: false });
+    const { issueId, finishNewestRunAgo } = await seedIdleRunStreak(1, { closingComment: false, livenessState: "needs_followup" });
     await finishNewestRunAgo(31 * 60_000);
     const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
     expect(result.escalated).toBe(1);
