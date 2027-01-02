@@ -164,9 +164,10 @@ describe("claude_local failure classification precedence", () => {
 
     const result = await execute(buildContext() as never);
 
+    // Claude had finished, so the fork reports the work and not its own kill signal.
     expect(result).toMatchObject({
-      exitCode: stop.exitCode,
-      signal: stop.signal,
+      exitCode: 0,
+      signal: null,
       errorCode: null,
       resultJson: { unmanagedBackgroundTask: terminalResultCleanup },
     });
