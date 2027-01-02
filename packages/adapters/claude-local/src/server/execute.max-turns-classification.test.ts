@@ -142,6 +142,10 @@ describe("claude_local failure classification precedence", () => {
     terminalResultSeen: true,
     signal: "SIGTERM",
     forceKilled: false,
+    trigger: "grace",
+    childRunning: true,
+    interruptedTurn: false,
+    backgroundWorkOutstanding: false,
   };
 
   it.each([
