@@ -132,6 +132,63 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
   });
 
+  // The control plane cancelled a continuation during setup because its task had
+  // moved on. The executor then proved that dispatch never entered the adapter.
+  async function settledPreparation() {
+    const { agent, run } = await fixture("continuation_task_ownership_changed", "settled");
+    const [settled] = await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: null, resultJson: {
+      ...run.resultJson, startupCancellation: { requestedAt: "2000-01-01T00:00:01Z", beforeNativeSelection: false },
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: "2000-01-01T00:00:17Z" },
+    } }).where(eq(heartbeatRuns.id, run.id)).returning();
+    return { agent, run: settled };
+  }
+
+  it("finishes a pause after a system cancel whose preparation settled before dispatch", async () => {
+    const { agent, run } = await settledPreparation();
+    const work = configureAgentLifecycle(db, {
+      requiredPluginIds: async () => [], runPlugin: async () => "complete",
+      runHost: createLifecycleDriver(db, {} as never).runHost,
+    });
+    try {
+      // Only the stop proof widens: an explicit Retry keeps its own rule.
+      expect(await canRetryStoppedRun(db, run)).toBe(false);
+      await createAgentLifecycle(db).pauseAgent(agent.id);
+      await work.process(agent.id);
+      const [paused] = await db.select().from(agents).where(eq(agents.id, agent.id));
+      expect(paused).toMatchObject({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] });
+    } finally { await work.stop(); }
+  });
+
+  const settledReceipt = { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: "2000-01-01T00:00:17Z" };
+  const systemCancel = { source: "control_plane", expected: true, initiator: { type: "system" },
+    reason: "stale", recordedAt: "2000-01-01T00:00:01Z" };
+  it.each([
+    { resultJson: { cancellation: systemCancel } },
+    { resultJson: { executionRecovery: settledReceipt } },
+    { resultJson: { cancellation: { ...systemCancel, expected: false }, executionRecovery: settledReceipt } },
+    { resultJson: { cancellation: systemCancel, executionRecovery: { ...settledReceipt, providerWorkStarted: true } } },
+    { resultJson: { cancellation: systemCancel, executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } },
+    { resultJson: { cancellation: systemCancel, executionRecovery: settledReceipt, workspaceRestoreFailure: "restore_lock_timeout" } },
+    { executionStage: "preparing" }, { executionStage: "dispatching" }, { executionStage: null },
+    { runtimeModeResolvedAt: new Date("2000-01-01T00:00:00Z") }, { processStartedAt: new Date("2000-01-01T00:00:00Z") },
+    { nativeSessionId: randomUUID() }, { nativeIssueId: randomUUID() }, { sessionIdAfter: "provider-session" },
+    { usageJson: { budgetDispatch: { handedOffAt: "2000-01-01T00:00:01Z" } } },
+    { runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" }, nativeExecutionInput: {} } },
+    { runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" }, remoteWorkspace: {} } },
+  ])("keeps a pause waiting when settled preparation is contradicted: %j", async patch => {
+    const { agent, run } = await settledPreparation();
+    await db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  it.each(["adapter.invoke", PROCESS_START_REQUESTED, "session.started"])(
+    "keeps a pause waiting when settled preparation has a recorded %s event", async eventType => {
+      const { agent, run } = await settledPreparation();
+      await db.insert(heartbeatRunEvents).values({ companyId: run.companyId, agentId: agent.id, runId: run.id, seq: 1, eventType });
+      expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+    },
+  );
+
   it("does not mistake an unproven HTTP dispatch for a resource wait", async () => {
     const { agent, run } = await fixture("cancelled", "dispatching");
     const [changed] = await db.update(heartbeatRuns).set({ resultJson: null,

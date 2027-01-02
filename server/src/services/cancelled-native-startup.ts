@@ -305,13 +305,41 @@ export async function isCancelledNativeStartup(db: Db, run: Run, coordinator: Co
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));
-  if ((!settled && leases.length === 0 && !historicalBeforeSelection) || leases.some(lease =>
-    lease.metadata?.pendingCleanupInFlight === true || (lease.provider === "local"
-      ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
-      : !hasRemoteTerminationReceipt(lease)))) return false;
+  if ((!settled && leases.length === 0 && !historicalBeforeSelection) || leases.some(leaseNeedsCleanup)) return false;
   // Reject contradictory retained evidence, including a crash after a launch
   // request but before the PID callback. Provider events never certify a stop.
   return !await nativeStartupHasExecutionEvidence(db, run);
+}
+
+function leaseNeedsCleanup(lease: typeof environmentLeases.$inferSelect): boolean {
+  return lease.metadata?.pendingCleanupInFlight === true || (lease.provider === "local"
+    ? !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
+    : !hasRemoteTerminationReceipt(lease));
+}
+
+/** Stop proof for a system cancel during setup, for example a continuation
+ * whose task changed owner. `settleCancelledLegacyPreparation` saves the
+ * receipt only after its executor unwound without entering the adapter. It
+ * does not acknowledge system cancels, so a pause must read the receipt itself.
+ * This proves only that nothing is running; it never admits a retry. */
+export async function isSettledCancelledPreparation(
+  db: Db, run: Run & Pick<typeof heartbeatRuns.$inferSelect, "usageJson">, coordinator: Coordinator | undefined,
+): Promise<boolean> {
+  const receipt = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
+  const cancellation = readRunCancellation(run.resultJson);
+  const dispatch = run.usageJson?.budgetDispatch as Record<string, unknown> | undefined;
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt || run.executionStage !== "settled" ||
+      cancellation?.source !== "control_plane" || !cancellation.expected ||
+      receipt?.kind !== "bootstrap" || receipt.providerWorkStarted !== false || typeof receipt.preparationSettledAt !== "string" ||
+      coordinator || dispatch?.handedOffAt != null || run.runtimeModeResolvedAt || run.nativeIssueId || run.nativeSessionId ||
+      run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter ||
+      run.runnerProfileJson?.nativeExecutionInput != null || run.runnerProfileJson?.nativeWorkspaceSync != null ||
+      run.runnerProfileJson?.remoteWorkspace != null || run.resultJson?.workspaceRestoreFailure != null ||
+      hasRequiredWorkspaceRecovery(run.resultJson) || await preparerMayStillUnwind(run)) return false;
+  const leases = await db.select().from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+  ));
+  return !leases.some(leaseNeedsCleanup) && !await nativeStartupHasExecutionEvidence(db, run);
 }
 
 async function nativeStartupHasExecutionEvidence(db: Db, run: Run) {
