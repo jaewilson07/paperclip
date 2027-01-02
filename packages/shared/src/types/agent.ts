@@ -104,6 +104,8 @@ export interface Agent {
   lifecycleState?: AgentLifecycleState;
   lifecycleVersion?: number;
   lifecycleError?: string | null;
+  /** Why a lifecycle step (pause, resume, verify) is waiting, e.g. `legacy_stop_unproven`; null when nothing is pending. */
+  lifecyclePendingReason?: string | null;
   reportsTo: string | null;
   capabilities: string | null;
   adapterType: AgentAdapterType;

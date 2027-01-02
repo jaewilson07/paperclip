@@ -338,8 +338,10 @@ export function agentRecordQueries(db: Db) {
   function normalizeAgentBaseRow(row: typeof agents.$inferSelect) {
     // The harness verification digest is server-only reuse state, never an API field.
     const { lifecycleOperation, lifecycleRequiredPluginIds, harnessVerifiedDigest, harnessVerifiedAt, ...publicRow } = row;
+    const pendingReason = (lifecycleOperation as { pendingReason?: unknown } | null)?.pendingReason;
     return withUrlKey({
       ...publicRow,
+      lifecyclePendingReason: typeof pendingReason === "string" ? pendingReason : null,
       permissions: normalizeAgentPermissions(row.permissions, { role: row.role }),
     });
   }
