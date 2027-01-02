@@ -380,18 +380,19 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
     // This is why the headers deadline is a hard timer rather than
     // `req.setTimeout`: an idle timeout never fires against this peer, because
     // every trickled header line resets it.
-    //
-    // The peer starts only once it has read the request. Bytes that are already
-    // buffered on the pre-connected socket before the request is attached make
-    // Node reject it as `socket hang up` (Agent.hasPendingRead), which would
-    // mask the deadline this test is about.
+    let sentHeaders = 0;
     const raw = netCreateServer((socket) => {
-      let beat: NodeJS.Timeout | undefined;
-      const stop = () => clearInterval(beat);
+      let beat: ReturnType<typeof setInterval> | undefined;
       socket.once("data", () => {
         socket.write("HTTP/1.1 200 OK\r\n");
-        beat = setInterval(() => socket.write("x-pad: keepalive\r\n"), 25);
+        const sendHeader = () => {
+          sentHeaders += 1;
+          socket.write("x-pad: keepalive\r\n");
+        };
+        sendHeader();
+        beat = setInterval(sendHeader, 25);
       });
+      const stop = () => clearInterval(beat);
       socket.on("close", stop);
       socket.on("error", stop);
     });
@@ -407,6 +408,7 @@ describe("guarded remote HTTP fetch (PAP-17098 DNS rebinding)", () => {
         responseTimeoutMs: 150,
         error: guardError,
       })).rejects.toMatchObject({ code: "remote_http_response_timeout" });
+      expect(sentHeaders).toBeGreaterThan(0);
 
       await flush();
       expect(network.sockets.map((socket) => socket.destroyed)).toEqual([true]);
